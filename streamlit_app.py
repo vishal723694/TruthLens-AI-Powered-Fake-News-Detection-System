@@ -457,6 +457,8 @@ def translate_hi_en(text: str) -> str:
     except Exception as e:
         st.warning(f"Translation failed: {e}")
         return text
+      if not text.strip():
+    return ""
 
 
 # ─────────────────────────────────────────────────────────────
