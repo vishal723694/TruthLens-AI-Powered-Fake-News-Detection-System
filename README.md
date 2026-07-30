@@ -299,3 +299,8 @@ MIT License — see [LICENSE](LICENSE) for details.
 #
 ### Version
 v1.0.1
+## Installation
+
+```bash
+pip install -r requirements.txt
+```
