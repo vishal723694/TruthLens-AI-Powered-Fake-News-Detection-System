@@ -304,3 +304,6 @@ v1.0.1
 ```bash
 pip install -r requirements.txt
 ```
+## License
+
+This project is intended for educational and research purposes.
