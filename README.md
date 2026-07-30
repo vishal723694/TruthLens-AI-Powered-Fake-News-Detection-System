@@ -19,6 +19,7 @@
 - [Overview](#-overview)
 - [Features](#-features)
 - [Tech Stack](#️-tech-stack)
+-  Pandas for data processing
 - [Project Structure](#-project-structure)
 - [Setup Instructions](#-setup-instructions)
 - [Usage](#-usage)
