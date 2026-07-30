@@ -426,7 +426,7 @@ def extract_from_url(url: str) -> Optional[str]:
 # ─────────────────────────────────────────────────────────────
 
 @st.cache_data(ttl=300)
-def fetch_news(api_key: str, query: str, n: int = 6) -> list:
+def fetch_news( query = query.strip() api_key: str, query: str, n: int = 6) -> list:
     if not api_key:
         return []
     try:
