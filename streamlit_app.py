@@ -54,6 +54,9 @@ from explainability import (
 
 st.set_page_config(
     page_title  = "TruthLens — Fake News Detector",
+  menu_items={
+    "About": f"TruthLens v{APP_VERSION} - AI-powered fake news detection",
+},
     page_icon   = "🔍",
     layout      = "wide",
     initial_sidebar_state = "expanded",
