@@ -18,6 +18,7 @@
 
 - [Overview](#-overview)
 - [Features](#-features)
+-  News confidence score visualization
 - Responsive user interface
 - [Tech Stack](#️-tech-stack)
 -  Pandas for data processing
