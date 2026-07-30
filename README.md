@@ -1,4 +1,4 @@
-# 🔍 TruthLens — Fake News Detection System
+<img width="1358" height="767" alt="image" src="https://github.com/user-attachments/assets/59b4575a-305e-4680-b1c0-c4a04807e499" /># 🔍 TruthLens — Fake News Detection System
 
 <div align="center">
 
@@ -293,3 +293,5 @@ MIT License — see [LICENSE](LICENSE) for details.
 - [LIME by Marco Ribeiro](https://github.com/marcotcr/lime)
 - [Streamlit](https://streamlit.io/)
 #
+### Version
+v1.0.1
