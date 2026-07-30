@@ -925,6 +925,7 @@ with tab_compare:
 
 with tab_history:
     st.markdown("### 📜 Prediction History")
+    st.caption("Review and export your previous prediction results.")
     history = load_history()
 
     if not history:
