@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 warnings.filterwarnings("ignore")
+APP_VERSION = "1.0.1"
 
 import streamlit as st
 import pandas as pd
