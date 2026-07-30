@@ -986,6 +986,6 @@ with tab_history:
         # CSV export
         csv = hdf.to_csv(index=False).encode("utf-8")
         st.download_button(
-            "⬇️ Export CSV", csv, "truthlens_history.csv", "text/csv",
+            "⬇️ Export CSV", csv, "truthlens_history.csv", mime="text/csv",
             use_container_width=True,
         )
