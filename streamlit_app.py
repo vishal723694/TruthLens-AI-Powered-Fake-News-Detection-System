@@ -351,7 +351,7 @@ def _load_roberta():
 # ─────────────────────────────────────────────────────────────
 # Prediction logic
 # ─────────────────────────────────────────────────────────────
-
+text = text.strip()
 def run_prediction(text: str, model_choice: str) -> Optional[Dict]:
     if "Basic" in model_choice:
         model, vec = _load_basic()
