@@ -413,7 +413,7 @@ def run_explanation(text: str, model_choice: str) -> Optional[Dict]:
 # ─────────────────────────────────────────────────────────────
 # URL extraction
 # ─────────────────────────────────────────────────────────────
-
+url = url.strip()
 def extract_from_url(url: str) -> Optional[str]:
     try:
         from newspaper import Article
