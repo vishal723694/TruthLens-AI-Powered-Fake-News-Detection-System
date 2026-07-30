@@ -28,6 +28,7 @@
 - [Explainability](#-explainability)
 - [Advanced Features](#-advanced-features)
 - [Future Improvements](#-future-improvements)
+- - [ ] Add user authentication
 
 ---
 
