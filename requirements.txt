@@ -32,7 +32,7 @@ newsapi-python
 deep-translator
 
 # ── Utilities ────────────────────────────────
-joblib
+- joblib
 tqdm
 python-dotenv
 matplotlib
