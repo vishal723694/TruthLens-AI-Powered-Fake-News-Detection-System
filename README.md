@@ -18,6 +18,7 @@
 
 - [Overview](#-overview)
 - [Features](#-features)
+- Responsive user interface
 - [Tech Stack](#️-tech-stack)
 -  Pandas for data processing
 - [Project Structure](#-project-structure)
