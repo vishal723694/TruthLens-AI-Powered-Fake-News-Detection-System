@@ -592,6 +592,7 @@ tab_text, tab_url, tab_live, tab_compare, tab_history = st.tabs([
 
 with tab_text:
     st.markdown("### Paste your article or headline")
+  st.caption("Tip: Use complete news articles for better prediction accuracy.")
 
     user_text = st.text_area(
         label="",
