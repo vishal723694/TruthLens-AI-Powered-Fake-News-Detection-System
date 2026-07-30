@@ -793,6 +793,7 @@ with tab_url:
 with tab_live:
     st.markdown("### 📡 Scan Live Headlines")
     st.info("Enter your [NewsAPI](https://newsapi.org/) key in the sidebar, then click Fetch.")
+  st.caption("Live headlines are fetched from NewsAPI and analyzed using the selected model.")
 
     if st.button("🔄 Fetch & Classify Headlines"):
         if not news_api_key:
