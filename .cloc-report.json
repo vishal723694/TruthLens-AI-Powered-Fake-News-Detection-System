@@ -1,0 +1,49 @@
+{"header" : {
+  "cloc_url"           : "github.com/AlDanial/cloc",
+  "cloc_version"       : "2.10",
+  "elapsed_seconds"    : 0.697823047637939,
+  "n_files"            : 107,
+  "n_lines"            : 5644,
+  "files_per_second"   : 153.334001165746,
+  "lines_per_second"   : 8088.01030448101,
+  "report_file"        : ".cloc-report.json"},
+"Python" :{
+  "nFiles": 91,
+  "blank": 910,
+  "comment": 603,
+  "code": 3419},
+"Markdown" :{
+  "nFiles": 10,
+  "blank": 120,
+  "comment": 0,
+  "code": 350},
+"Jupyter Notebook" :{
+  "nFiles": 1,
+  "blank": 0,
+  "comment": 69,
+  "code": 50},
+"Text" :{
+  "nFiles": 1,
+  "blank": 7,
+  "comment": 0,
+  "code": 37},
+"JSON" :{
+  "nFiles": 2,
+  "blank": 0,
+  "comment": 0,
+  "code": 30},
+"Bourne Shell" :{
+  "nFiles": 1,
+  "blank": 6,
+  "comment": 1,
+  "code": 24},
+"YAML" :{
+  "nFiles": 1,
+  "blank": 5,
+  "comment": 0,
+  "code": 13},
+"SUM": {
+  "blank": 1048,
+  "comment": 673,
+  "code": 3923,
+  "nFiles": 107} }
