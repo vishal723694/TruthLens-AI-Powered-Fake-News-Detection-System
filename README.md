@@ -310,3 +310,6 @@ This project is intended for educational and research purposes.
 ## Contributing
 
 Contributions are welcome. Please open an issue first to discuss major changes before submitting a pull request.
+## Support
+
+If you find this project useful, consider giving it a ⭐ on GitHub.
