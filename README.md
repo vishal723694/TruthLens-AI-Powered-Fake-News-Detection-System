@@ -307,3 +307,6 @@ pip install -r requirements.txt
 ## License
 
 This project is intended for educational and research purposes.
+## Contributing
+
+Contributions are welcome. Please open an issue first to discuss major changes before submitting a pull request.
