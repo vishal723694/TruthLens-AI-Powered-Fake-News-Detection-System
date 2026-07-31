@@ -1,0 +1,5 @@
+APP_NAME = "TruthLens"
+APP_VERSION = "1.0.1"
+
+FAKE = "FAKE"
+REAL = "REAL"
