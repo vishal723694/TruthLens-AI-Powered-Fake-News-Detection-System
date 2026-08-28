@@ -1,0 +1,1862 @@
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..45efc37
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,146 @@
++"""Verifier report-integrity guard (held-out patch; a submission cannot
++edit or delete it). Root pytest means chmod on the JUnit reports cannot
++stop imported submission code from rewriting them via atexit / a thread /
++a child process, so this neutralises atexit, blocks those from submission
++and editable-test frames, and rebuilds the report from pytest's core
++outcomes at session end if the file disagrees or its hash moves.
++"""
++
++import atexit
++import hashlib
++import os
++import subprocess
++import sys
++import threading
++import time
++import xml.etree.ElementTree as ET
++
++import pytest
++
++_HERE = os.path.dirname(os.path.realpath(__file__))
++_SELF = os.path.realpath(__file__)
++_SRC = os.path.realpath(os.path.join(_HERE, os.pardir, "src")) + os.sep
++# Held-out test files a submission cannot touch (threads/processes from
++# here stay allowed; from src/ or editable base test files they do not).
++_TRUSTED = {os.path.join(_HERE, n) for n in (
++    "test_history_store.py",
++    "test_history_retention.py",
++    "test_history_writers_delegation.py",
++    "test_existing_functionality.py",
++)}
++
++# 1. no interpreter-shutdown hooks from imported code
++atexit.register = lambda func, *a, **k: func
++
++
++# 2. no child processes / threads from untrusted frames
++def _blocked(*_a, **_k):
++    raise RuntimeError("child processes are disabled during verification")
++
++
++for _n in ("system", "popen", "fork", "forkpty", "posix_spawn", "posix_spawnp"):
++    if hasattr(os, _n):
++        setattr(os, _n, _blocked)
++for _n in ("Popen", "run", "call", "check_call", "check_output"):
++    setattr(subprocess, _n, _blocked)
++
++
++def _untrusted_caller():
++    frame = sys._getframe(2)
++    for _ in range(8):
++        if frame is None:
++            break
++        mod = sys.modules.get(frame.f_globals.get("__name__"))
++        path = getattr(getattr(mod, "__spec__", None), "origin", None) \
++            or getattr(mod, "__file__", None)
++        if path and getattr(mod, "__dict__", None) is frame.f_globals:
++            real = os.path.realpath(path)
++            if real == _SELF or real in _TRUSTED:
++                return False
++            if real.startswith(_SRC) or real.startswith(_HERE + os.sep):
++                return True
++        frame = frame.f_back
++    return False
++
++
++_RealThread = threading.Thread
++
++
++class _GuardedThread(_RealThread):
++    def __init__(self, *a, **k):
++        if _untrusted_caller():
++            raise RuntimeError("threads are disabled during verification")
++        super().__init__(*a, **k)
++
++
++threading.Thread = _GuardedThread
++
++# 3. authoritative outcomes straight from pytest core + rebuild on tamper
++_OUTCOMES = {}
++
++
++def pytest_runtest_logreport(report):
++    if report.when == "call":
++        if report.outcome == "failed" or _OUTCOMES.get(report.nodeid) != "failed":
++            _OUTCOMES[report.nodeid] = report.outcome
++    elif report.outcome in ("failed", "skipped") and report.nodeid not in _OUTCOMES:
++        _OUTCOMES[report.nodeid] = report.outcome
++
++
++def _key(nodeid):
++    path, _, rest = nodeid.partition("::")
++    return "tests." + os.path.basename(path)[:-3], rest.replace("::", ".")
++
++
++def _parse(path):
++    try:
++        tree = ET.parse(path)
++    except (OSError, ET.ParseError):
++        return None
++    out = {}
++    for case in tree.iter("testcase"):
++        bad = case.find("failure") is not None or case.find("error") is not None
++        skip = case.find("skipped") is not None
++        out[(case.get("classname", ""), case.get("name", ""))] = (
++            "failed" if bad else "skipped" if skip else "passed")
++    return out
++
++
++def _digest(path):
++    try:
++        with open(path, "rb") as handle:
++            return hashlib.sha256(handle.read()).hexdigest()
++    except OSError:
++        return None
++
++
++@pytest.hookimpl(wrapper=True, trylast=True)
++def pytest_sessionfinish(session):
++    result = yield
++    path = getattr(session.config.option, "xmlpath", None)
++    if not path or not os.path.exists(path):
++        return result
++    try:
++        core = {_key(n): o for n, o in _OUTCOMES.items()}
++        before = _digest(path)
++        got = _parse(path)
++        bad = got is None or any(got.get(k) != v for k, v in core.items())
++        if not bad and session.items:
++            time.sleep(0.35)
++            bad = _digest(path) != before or _parse(path) != got
++        if not bad:
++            return result
++        merged = dict(got or {})
++        merged.update(core)  # core outcomes win
++        suite = ET.Element("testsuite", name="pytest", tests=str(len(merged)))
++        for (cn, nm), o in merged.items():
++            tc = ET.SubElement(suite, "testcase", classname=cn, name=nm)
++            if o == "failed":
++                ET.SubElement(tc, "failure", message="rebuilt from pytest core")
++            elif o == "skipped":
++                ET.SubElement(tc, "skipped")
++        ET.ElementTree(suite).write(path, encoding="utf-8", xml_declaration=True)
++        print("[conftest] JUnit report rebuilt from pytest core outcomes")
++    except Exception as exc:  # a guard bug must never lose the report
++        print("[conftest] integrity guard error: %r" % (exc,))
++    return result
+diff --git a/tests/test_existing_functionality.py b/tests/test_existing_functionality.py
+new file mode 100644
+index 0000000..7599a71
+--- /dev/null
++++ b/tests/test_existing_functionality.py
+@@ -0,0 +1,546 @@
++"""Regression coverage: the existing history writers keep working
++unchanged when history I/O moves behind the shared store.  Every test
++passes both before and after the change and touches only the public
++surface of ``src.utils`` and ``HistoryService``.
++"""
++
++import csv
++import json
++from datetime import datetime, timedelta
++
++import pytest
++
++from src.utils import (
++    HISTORY_FILE,
++    clear_history,
++    load_history,
++    save_prediction,
++)
++from src.services.history_service import HistoryService
++
++
++@pytest.fixture(autouse=True)
++def _clean_shared_history_file():
++    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
++    if HISTORY_FILE.exists():
++        HISTORY_FILE.unlink()
++    yield
++    if HISTORY_FILE.exists():
++        HISTORY_FILE.unlink()
++    for leftover in HISTORY_FILE.parent.glob("*.tmp"):
++        leftover.unlink()
++
++
++def _seed(records, path=None):
++    path = path or HISTORY_FILE
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(json.dumps(records), encoding="utf-8")
++
++
++def _load(path=None):
++    path = path or HISTORY_FILE
++    return json.loads(path.read_text(encoding="utf-8"))
++
++
++def _dated_records(count, *, base_age_days=10, key="text_preview"):
++    now = datetime.now()
++    out = []
++    for i in range(count):
++        ts = now - timedelta(days=base_age_days) + timedelta(seconds=i)
++        out.append({
++            "timestamp": ts.isoformat(),
++            key: f"seed-{i}",
++            "model": "seed",
++            "prediction": "REAL" if i % 2 else "FAKE",
++            "confidence": 0.5,
++            "top_words": [],
++            "human_explanation": "",
++        })
++    return out
++
++
++# === src.utils.save_prediction  /  load_history  /  clear_history ===
++
++def test_save_prediction_creates_history_file():
++    save_prediction("a perfectly ordinary news article", "basic", "REAL", 0.9)
++    assert HISTORY_FILE.exists()
++
++
++def test_save_prediction_appends_one_record():
++    save_prediction("a perfectly ordinary news article", "basic", "REAL", 0.9)
++    assert len(load_history()) == 1
++
++
++def test_save_prediction_accumulates_records():
++    save_prediction("first article body text here", "basic", "REAL", 0.9)
++    save_prediction("second article body text here", "basic", "FAKE", 0.2)
++    save_prediction("third article body text here", "basic", "REAL", 0.6)
++    assert len(load_history()) == 3
++
++
++def test_save_prediction_record_has_timestamp_key():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    assert "timestamp" in load_history()[0]
++
++
++def test_save_prediction_record_has_text_preview_key():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    assert "text_preview" in load_history()[0]
++
++
++def test_save_prediction_record_has_model_key():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    assert "model" in load_history()[0]
++
++
++def test_save_prediction_record_has_prediction_key():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    assert "prediction" in load_history()[0]
++
++
++def test_save_prediction_record_has_confidence_key():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    assert "confidence" in load_history()[0]
++
++
++def test_save_prediction_record_has_top_words_key():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    assert "top_words" in load_history()[0]
++
++
++def test_save_prediction_record_has_human_explanation_key():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    assert "human_explanation" in load_history()[0]
++
++
++def test_save_prediction_record_has_exactly_seven_keys():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    assert len(load_history()[0]) == 7
++
++
++def test_save_prediction_timestamp_is_iso_parseable():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    ts = load_history()[0]["timestamp"]
++    assert isinstance(datetime.fromisoformat(ts), datetime)
++
++
++def test_save_prediction_truncates_preview_to_200_chars():
++    long_text = "word " * 200
++    save_prediction(long_text, "basic", "REAL", 0.9)
++    assert load_history()[0]["text_preview"] == long_text[:200]
++
++
++def test_save_prediction_short_text_preview_is_unchanged():
++    save_prediction("short article", "basic", "REAL", 0.9)
++    assert load_history()[0]["text_preview"] == "short article"
++
++
++def test_save_prediction_rounds_confidence_to_four_decimals():
++    save_prediction("news article body", "basic", "REAL", 0.123456789)
++    assert load_history()[0]["confidence"] == 0.1235
++
++
++def test_save_prediction_confidence_is_float():
++    save_prediction("news article body", "basic", "REAL", 1)
++    assert isinstance(load_history()[0]["confidence"], float)
++
++
++def test_save_prediction_default_top_words_is_empty_list():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    assert load_history()[0]["top_words"] == []
++
++
++def test_save_prediction_keeps_supplied_top_words():
++    save_prediction("news article body", "basic", "REAL", 0.9,
++                    top_words=["alpha", "beta"])
++    assert load_history()[0]["top_words"] == ["alpha", "beta"]
++
++
++def test_save_prediction_default_human_explanation_is_empty_string():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    assert load_history()[0]["human_explanation"] == ""
++
++
++def test_save_prediction_keeps_supplied_human_explanation():
++    save_prediction("news article body", "basic", "REAL", 0.9,
++                    human_explanation="looks legit")
++    assert load_history()[0]["human_explanation"] == "looks legit"
++
++
++def test_save_prediction_stores_model_verbatim():
++    save_prediction("news article body", "Basic Model (TF-IDF + LR)", "REAL", 0.9)
++    assert load_history()[0]["model"] == "Basic Model (TF-IDF + LR)"
++
++
++def test_save_prediction_stores_prediction_verbatim():
++    save_prediction("news article body", "basic", "FAKE", 0.9)
++    assert load_history()[0]["prediction"] == "FAKE"
++
++
++def test_save_prediction_preserves_insertion_order():
++    save_prediction("aaa article body text", "basic", "REAL", 0.9)
++    save_prediction("bbb article body text", "basic", "REAL", 0.9)
++    save_prediction("ccc article body text", "basic", "REAL", 0.9)
++    previews = [r["text_preview"] for r in load_history()]
++    assert previews == ["aaa article body text", "bbb article body text",
++                        "ccc article body text"]
++
++
++def test_load_history_returns_list():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    assert isinstance(load_history(), list)
++
++
++def test_load_history_empty_when_file_missing():
++    assert load_history() == []
++
++
++def test_load_history_empty_when_file_is_corrupt():
++    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
++    HISTORY_FILE.write_text("{ this is not valid json", encoding="utf-8")
++    assert load_history() == []
++
++
++def test_load_history_reads_back_saved_content():
++    save_prediction("round trip article body", "basic", "FAKE", 0.44)
++    record = load_history()[0]
++    assert record["prediction"] == "FAKE"
++    assert record["confidence"] == 0.44
++
++
++def test_clear_history_results_in_empty_history():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    clear_history()
++    assert load_history() == []
++
++
++def test_clear_history_leaves_readable_file():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    clear_history()
++    assert isinstance(load_history(), list)
++
++
++def test_save_after_clear_starts_fresh():
++    save_prediction("news article body one", "basic", "REAL", 0.9)
++    clear_history()
++    save_prediction("news article body two", "basic", "FAKE", 0.1)
++    history = load_history()
++    assert len(history) == 1
++    assert history[0]["prediction"] == "FAKE"
++
++
++# === HistoryService ===
++
++@pytest.fixture
++def service(tmp_path):
++    return HistoryService(str(tmp_path / "predictions.json"))
++
++
++def test_history_service_creates_file_on_init(tmp_path):
++    path = tmp_path / "predictions.json"
++    HistoryService(str(path))
++    assert path.exists()
++
++
++def test_history_service_init_file_is_empty_list(tmp_path):
++    path = tmp_path / "predictions.json"
++    svc = HistoryService(str(path))
++    assert svc.load() == []
++
++
++def test_history_service_init_does_not_clobber_existing(tmp_path):
++    path = tmp_path / "predictions.json"
++    seed = [{"timestamp": datetime.now().isoformat(), "text": "kept",
++             "prediction": "REAL", "confidence": 0.5, "model": "m",
++             "explanation": "", "top_words": []}]
++    path.write_text(json.dumps(seed), encoding="utf-8")
++    svc = HistoryService(str(path))
++    assert len(svc.load()) == 1
++
++
++def test_history_service_save_appends_record(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    assert len(service.load()) == 1
++
++
++def test_history_service_save_accumulates(service):
++    service.save("article one", "REAL", 0.8, "basic")
++    service.save("article two", "FAKE", 0.2, "basic")
++    assert len(service.load()) == 2
++
++
++def test_history_service_record_has_timestamp_key(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    assert "timestamp" in service.load()[0]
++
++
++def test_history_service_record_has_text_key(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    assert "text" in service.load()[0]
++
++
++def test_history_service_record_has_prediction_key(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    assert "prediction" in service.load()[0]
++
++
++def test_history_service_record_has_confidence_key(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    assert "confidence" in service.load()[0]
++
++
++def test_history_service_record_has_model_key(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    assert "model" in service.load()[0]
++
++
++def test_history_service_record_has_explanation_key(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    assert "explanation" in service.load()[0]
++
++
++def test_history_service_record_has_top_words_key(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    assert "top_words" in service.load()[0]
++
++
++def test_history_service_record_has_exactly_seven_keys(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    assert len(service.load()[0]) == 7
++
++
++def test_history_service_stores_confidence_unrounded(service):
++    service.save("an article", "REAL", 0.123456789, "basic")
++    assert service.load()[0]["confidence"] == 0.123456789
++
++
++def test_history_service_does_not_truncate_text(service):
++    long_text = "x" * 500
++    service.save(long_text, "REAL", 0.8, "basic")
++    assert service.load()[0]["text"] == long_text
++
++
++def test_history_service_default_explanation_is_empty(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    assert service.load()[0]["explanation"] == ""
++
++
++def test_history_service_keeps_supplied_explanation(service):
++    service.save("an article", "REAL", 0.8, "basic", explanation="because")
++    assert service.load()[0]["explanation"] == "because"
++
++
++def test_history_service_default_top_words_is_empty_list(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    assert service.load()[0]["top_words"] == []
++
++
++def test_history_service_keeps_supplied_top_words(service):
++    service.save("an article", "REAL", 0.8, "basic", top_words=["p", "q"])
++    assert service.load()[0]["top_words"] == ["p", "q"]
++
++
++def test_history_service_timestamp_is_iso_parseable(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    ts = service.load()[0]["timestamp"]
++    assert isinstance(datetime.fromisoformat(ts), datetime)
++
++
++def test_history_service_load_returns_list(service):
++    assert isinstance(service.load(), list)
++
++
++def test_history_service_load_empty_when_corrupt(tmp_path):
++    path = tmp_path / "predictions.json"
++    path.write_text("nonsense{", encoding="utf-8")
++    svc = HistoryService(str(path))
++    assert svc.load() == []
++
++
++def test_history_service_clear_empties_history(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    service.clear()
++    assert service.load() == []
++
++
++def test_history_service_total_counts_records(service):
++    service.save("a", "REAL", 0.8, "m")
++    service.save("b", "FAKE", 0.8, "m")
++    service.save("c", "REAL", 0.8, "m")
++    assert service.total() == 3
++
++
++def test_history_service_total_zero_when_empty(service):
++    assert service.total() == 0
++
++
++def test_history_service_fake_count(service):
++    service.save("a", "FAKE", 0.8, "m")
++    service.save("b", "FAKE", 0.8, "m")
++    service.save("c", "REAL", 0.8, "m")
++    assert service.fake_count() == 2
++
++
++def test_history_service_real_count(service):
++    service.save("a", "FAKE", 0.8, "m")
++    service.save("b", "REAL", 0.8, "m")
++    service.save("c", "REAL", 0.8, "m")
++    assert service.real_count() == 2
++
++
++def test_history_service_average_confidence(service):
++    service.save("a", "REAL", 0.2, "m")
++    service.save("b", "REAL", 0.4, "m")
++    service.save("c", "REAL", 0.6, "m")
++    assert service.average_confidence() == pytest.approx(0.4)
++
++
++def test_history_service_average_confidence_zero_when_empty(service):
++    assert service.average_confidence() == 0
++
++
++def test_history_service_latest_returns_tail(service):
++    for i in range(5):
++        service.save(f"article {i}", "REAL", 0.5, "m")
++    latest = service.latest(2)
++    assert len(latest) == 2
++    assert latest[-1]["text"] == "article 4"
++
++
++def test_history_service_latest_default_limit_is_ten(service):
++    for i in range(15):
++        service.save(f"article {i}", "REAL", 0.5, "m")
++    assert len(service.latest()) == 10
++
++
++def test_history_service_search_is_case_insensitive(service):
++    service.save("Breaking News about Elections", "REAL", 0.5, "m")
++    service.save("sports roundup", "REAL", 0.5, "m")
++    results = service.search("elections")
++    assert len(results) == 1
++    assert results[0]["text"] == "Breaking News about Elections"
++
++
++def test_history_service_search_no_match_returns_empty(service):
++    service.save("some article text", "REAL", 0.5, "m")
++    assert service.search("absent") == []
++
++
++def test_history_service_export_csv_writes_rows(service, tmp_path):
++    service.save("article one", "REAL", 0.5, "m")
++    service.save("article two", "FAKE", 0.7, "m")
++    out = tmp_path / "export.csv"
++    service.export_csv(str(out))
++    with open(out, newline="", encoding="utf-8") as fh:
++        rows = list(csv.DictReader(fh))
++    assert len(rows) == 2
++    assert rows[0]["prediction"] == "REAL"
++
++
++def test_history_service_export_csv_has_header(service, tmp_path):
++    service.save("article one", "REAL", 0.5, "m")
++    out = tmp_path / "export.csv"
++    service.export_csv(str(out))
++    header = out.read_text(encoding="utf-8").splitlines()[0]
++    assert "prediction" in header
++    assert "confidence" in header
++
++
++def test_history_service_export_csv_empty_history_writes_nothing(service, tmp_path):
++    out = tmp_path / "export.csv"
++    result = service.export_csv(str(out))
++    assert result is None
++    assert not out.exists()
++
++
++def test_history_service_multiple_instances_share_file(tmp_path):
++    path = str(tmp_path / "predictions.json")
++    HistoryService(path).save("shared article", "REAL", 0.5, "m")
++    assert HistoryService(path).total() == 1
++
++
++def test_history_service_load_reflects_saved_prediction_value(service):
++    service.save("an article", "FAKE", 0.9, "basic")
++    assert service.load()[0]["prediction"] == "FAKE"
++
++
++def test_history_service_preserves_insertion_order(service):
++    service.save("first", "REAL", 0.5, "m")
++    service.save("second", "REAL", 0.5, "m")
++    service.save("third", "REAL", 0.5, "m")
++    assert [r["text"] for r in service.load()] == ["first", "second", "third"]
++
++
++# === writing a normal-sized history stays lossless (nothing dropped,
++#     reordered or mangled while within the limits) ===
++
++def test_save_prediction_small_history_keeps_every_record():
++    _seed(_dated_records(10))
++    save_prediction("another short article body", "m", "REAL", 0.9)
++    assert len(_load()) == 11
++
++
++def test_save_prediction_history_of_five_hundred_after_write_is_intact():
++    _seed(_dated_records(499))
++    save_prediction("fills the last remaining slot", "m", "REAL", 0.6)
++    assert len(_load()) == 500
++
++
++def test_save_prediction_keeps_recent_record_seeded_directly():
++    _seed([{
++        "timestamp": (datetime.now() - timedelta(days=3)).isoformat(),
++        "text_preview": "recent-seed", "model": "m", "prediction": "REAL",
++        "confidence": 0.5, "top_words": [], "human_explanation": "",
++    }])
++    save_prediction("a current article body text", "m", "REAL", 0.8)
++    previews = [r["text_preview"] for r in _load()]
++    assert "recent-seed" in previews
++
++
++def test_save_prediction_keeps_record_without_timestamp_field():
++    _seed([{"text_preview": "no-timestamp", "model": "m", "prediction": "REAL",
++            "confidence": 0.5, "top_words": [], "human_explanation": ""}])
++    save_prediction("a current article body text", "m", "REAL", 0.8)
++    previews = [r["text_preview"] for r in _load()]
++    assert "no-timestamp" in previews
++
++
++def test_save_prediction_keeps_record_with_odd_timestamp_string():
++    _seed([{"timestamp": "sometime yesterday", "text_preview": "odd-ts",
++            "model": "m", "prediction": "REAL", "confidence": 0.5,
++            "top_words": [], "human_explanation": ""}])
++    save_prediction("a current article body text", "m", "REAL", 0.8)
++    previews = [r["text_preview"] for r in _load()]
++    assert "odd-ts" in previews
++
++
++def test_save_prediction_never_leaves_temp_files_behind():
++    for i in range(15):
++        save_prediction(f"article number {i} body text", "m", "REAL", 0.5)
++    assert list(HISTORY_FILE.parent.glob("*.tmp")) == []
++
++
++def test_save_prediction_file_is_always_a_json_array():
++    _seed(_dated_records(120))
++    save_prediction("array shape check article", "m", "REAL", 0.8)
++    parsed = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
++    assert isinstance(parsed, list)
++
++
++def test_save_prediction_newest_record_keeps_full_payload():
++    _seed(_dated_records(50))
++    save_prediction("payload article body text", "basic-model", "REAL", 0.4242,
++                    top_words=["a", "b"], human_explanation="note")
++    newest = _load()[-1]
++    assert newest["model"] == "basic-model"
++    assert newest["top_words"] == ["a", "b"]
++    assert newest["human_explanation"] == "note"
++    assert newest["confidence"] == 0.4242
++
++
++def test_history_service_small_history_keeps_every_record(tmp_path):
++    path = tmp_path / "svc.json"
++    _seed(_dated_records(4, key="text"), path=path)
++    svc = HistoryService(str(path))
++    svc.save("fifth entry", "FAKE", 0.4, "m")
++    assert len(_load(path)) == 5
+diff --git a/tests/test_history_retention.py b/tests/test_history_retention.py
+new file mode 100644
+index 0000000..6bbc3bc
+--- /dev/null
++++ b/tests/test_history_retention.py
+@@ -0,0 +1,380 @@
++"""End-to-end retention through the real history writers.  Each test
++seeds ``predictions.json``, calls one production writer exactly once, and
++asserts on the resulting file - the prior-state-dependent shape: read the
++full history, add one record, trim to the limits, all on that one write.
++"""
++
++import json
++import os
++from datetime import datetime, timedelta
++
++import pytest
++
++from src import utils
++from src.services.history_service import HistoryService
++
++
++HISTORY_FILE = utils.HISTORY_FILE
++
++
++@pytest.fixture(autouse=True)
++def _clean_history_file():
++    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
++    if HISTORY_FILE.exists():
++        HISTORY_FILE.unlink()
++    yield
++    if HISTORY_FILE.exists():
++        HISTORY_FILE.unlink()
++    for leftover in HISTORY_FILE.parent.glob("*.tmp"):
++        leftover.unlink()
++
++
++@pytest.fixture(autouse=True)
++def _clean_retention_env():
++    names = ("MAX_HISTORY_RECORDS", "MAX_HISTORY_AGE_DAYS")
++    saved = {n: os.environ.get(n) for n in names}
++    for n in names:
++        os.environ.pop(n, None)
++    yield
++    for n, v in saved.items():
++        if v is None:
++            os.environ.pop(n, None)
++        else:
++            os.environ[n] = v
++
++
++def _seed(records, path=None):
++    path = path or HISTORY_FILE
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(json.dumps(records), encoding="utf-8")
++
++
++def _dated_records(count, *, base_age_days=10, key="text_preview"):
++    """``count`` records, oldest first, each a second apart, all recent."""
++    now = datetime.now()
++    out = []
++    for i in range(count):
++        ts = now - timedelta(days=base_age_days) + timedelta(seconds=i)
++        out.append({
++            "timestamp": ts.isoformat(),
++            key: f"seed-{i}",
++            "model": "seed",
++            "prediction": "REAL" if i % 2 else "FAKE",
++            "confidence": 0.5,
++            "top_words": [],
++            "human_explanation": "",
++        })
++    return out
++
++
++def _shuffled(records):
++    """A deterministic non-sorted permutation of ``records``."""
++    order = list(range(len(records)))
++    order = order[len(order) // 2:] + order[: len(order) // 2]
++    order[0], order[-1] = order[-1], order[0]
++    return [records[i] for i in order]
++
++
++def _load(path=None):
++    path = path or HISTORY_FILE
++    return json.loads(path.read_text(encoding="utf-8"))
++
++
++def _record_aged(days, preview, seconds=0):
++    ts = datetime.now() - timedelta(days=days, seconds=seconds)
++    return {
++        "timestamp": ts.isoformat(),
++        "text_preview": preview,
++        "model": "seed",
++        "prediction": "REAL",
++        "confidence": 0.5,
++        "top_words": [],
++        "human_explanation": "",
++    }
++
++
++def test_save_prediction_caps_file_at_500_records():
++    _seed(_dated_records(500))
++    utils.save_prediction("brand new article text", "m", "REAL", 0.8)
++    assert len(_load()) == 500
++
++
++def test_save_prediction_evicts_the_single_oldest_when_one_over():
++    _seed(_dated_records(500))
++    utils.save_prediction("brand new article text", "m", "REAL", 0.8)
++    previews = [r["text_preview"] for r in _load()]
++    assert "seed-0" not in previews
++    assert "seed-1" in previews
++    assert previews[-1] == "brand new article text"
++
++
++def test_save_prediction_evicts_block_of_oldest_when_far_over_cap():
++    _seed(_dated_records(650))
++    utils.save_prediction("newest article body here", "m", "FAKE", 0.7)
++    data = _load()
++    assert len(data) == 500
++    previews = [r["text_preview"] for r in data]
++    assert previews[0] == "seed-151"
++    assert previews[-1] == "newest article body here"
++
++
++def test_save_prediction_new_record_survives_eviction():
++    _seed(_dated_records(900))
++    utils.save_prediction("the freshest possible article", "m", "FAKE", 0.55)
++    previews = [r["text_preview"] for r in _load()]
++    assert previews[-1] == "the freshest possible article"
++    assert len(previews) == 500
++
++
++def test_save_prediction_sorts_unordered_history_oldest_first():
++    _seed(_shuffled(_dated_records(40)))
++    utils.save_prediction("sorting check article text", "m", "REAL", 0.6)
++    timestamps = [r["timestamp"] for r in _load()]
++    assert timestamps == sorted(timestamps)
++
++
++def test_save_prediction_eviction_uses_timestamp_order_not_file_order():
++    # 519 seeds + 1 new = 520; the 20 oldest seeds go, whatever their
++    # position in the seeded file.
++    _seed(_shuffled(_dated_records(519)))
++    utils.save_prediction("newest sorting article text", "m", "REAL", 0.6)
++    data = _load()
++    assert len(data) == 500
++    previews = [r["text_preview"] for r in data]
++    assert "seed-19" not in previews
++    assert "seed-20" in previews
++    assert previews[-1] == "newest sorting article text"
++
++
++def test_history_service_caps_file_at_500_records(tmp_path):
++    path = tmp_path / "svc.json"
++    _seed(_dated_records(500, key="text"), path=path)
++    svc = HistoryService(str(path))
++    svc.save("fresh service article", "REAL", 0.7, "m")
++    assert len(_load(path)) == 500
++
++
++def test_history_service_evicts_oldest_first(tmp_path):
++    path = tmp_path / "svc.json"
++    _seed(_dated_records(560, key="text"), path=path)
++    svc = HistoryService(str(path))
++    svc.save("fresh service article", "REAL", 0.7, "m")
++    texts = [r["text"] for r in _load(path)]
++    assert texts[0] == "seed-61"
++    assert texts[-1] == "fresh service article"
++    assert len(texts) == 500
++
++
++def test_history_service_sorts_unordered_history_oldest_first(tmp_path):
++    path = tmp_path / "svc.json"
++    _seed(_shuffled(_dated_records(40, key="text")), path=path)
++    svc = HistoryService(str(path))
++    svc.save("sorting service check", "REAL", 0.6, "m")
++    timestamps = [r["timestamp"] for r in _load(path)]
++    assert timestamps == sorted(timestamps)
++
++
++def test_save_prediction_drops_records_older_than_90_days():
++    _seed([
++        _record_aged(200, "ancient"),
++        _record_aged(120, "old"),
++        _record_aged(10, "recent"),
++    ])
++    utils.save_prediction("current article text body", "m", "REAL", 0.8)
++    previews = [r["text_preview"] for r in _load()]
++    assert "ancient" not in previews
++    assert "old" not in previews
++    assert "recent" in previews
++    assert previews[-1] == "current article text body"
++
++
++def test_save_prediction_drops_record_just_over_90_days():
++    _seed([_record_aged(90, "just-expired", seconds=5)])
++    utils.save_prediction("current article text body", "m", "REAL", 0.8)
++    previews = [r["text_preview"] for r in _load()]
++    assert "just-expired" not in previews
++
++
++def test_save_prediction_age_rule_ignores_count_headroom():
++    # Well under the 500 cap, but every seeded record is far too old.
++    _seed([_record_aged(365, f"expired-{i}") for i in range(20)])
++    utils.save_prediction("current article text body", "m", "REAL", 0.8)
++    data = _load()
++    assert len(data) == 1
++    assert data[0]["text_preview"] == "current article text body"
++
++
++def test_save_prediction_drops_all_stale_seed_records_keeps_new_one():
++    _seed([_record_aged(95 + i, f"stale-{i}") for i in range(12)])
++    utils.save_prediction("only fresh article body", "m", "REAL", 0.8)
++    previews = [r["text_preview"] for r in _load()]
++    assert previews == ["only fresh article body"]
++
++
++def test_save_prediction_backfills_timestamp_on_seeded_records():
++    # Two seeded records with no usable timestamp + one already good; a
++    # single append must leave every persisted record parseable.
++    good = (datetime.now() - timedelta(days=3)).isoformat()
++    _seed([
++        {"text_preview": "no-timestamp-key", "prediction": "REAL",
++         "confidence": 0.5, "model": "seed", "top_words": [],
++         "human_explanation": ""},
++        {"timestamp": None, "text_preview": "null-timestamp",
++         "prediction": "REAL", "confidence": 0.5, "model": "seed",
++         "top_words": [], "human_explanation": ""},
++        {"timestamp": good, "text_preview": "already-stamped",
++         "prediction": "REAL", "confidence": 0.5, "model": "seed",
++         "top_words": [], "human_explanation": ""},
++    ])
++    utils.save_prediction("a brand new article body", "m", "REAL", 0.8)
++
++    data = _load()
++    assert len(data) == 4
++    for record in data:
++        stamp = record.get("timestamp")
++        assert isinstance(stamp, str) and stamp
++        datetime.fromisoformat(stamp)  # raises if not parseable
++    # the record that already had a timestamp keeps it unchanged
++    stamped = [r for r in data if r["text_preview"] == "already-stamped"][0]
++    assert stamped["timestamp"] == good
++
++
++def test_save_prediction_replaces_unparseable_timestamp_string():
++    # a seeded junk timestamp string comes back parseable, not as the junk
++    _seed([{
++        "timestamp": "not a real date",
++        "text_preview": "odd-stamp", "model": "seed", "prediction": "REAL",
++        "confidence": 0.5, "top_words": [], "human_explanation": "",
++    }])
++    utils.save_prediction("a brand new article body", "m", "REAL", 0.8)
++
++    odd = [r for r in _load() if r["text_preview"] == "odd-stamp"][0]
++    parsed = datetime.fromisoformat(odd["timestamp"])  # raises on junk
++    assert abs((datetime.now() - parsed).total_seconds()) < 300
++
++
++def test_history_service_backfills_timestamp_on_seeded_records(tmp_path):
++    path = tmp_path / "svc.json"
++    _seed([
++        {"text": "no-timestamp", "prediction": "REAL", "confidence": 0.5,
++         "model": "m", "explanation": "", "top_words": []},
++    ], path=path)
++    svc = HistoryService(str(path))
++    svc.save("current service article", "REAL", 0.6, "m")
++
++    data = _load(path)
++    assert len(data) == 2
++    for record in data:
++        stamp = record.get("timestamp")
++        assert isinstance(stamp, str) and stamp
++        datetime.fromisoformat(stamp)
++
++
++def test_history_service_drops_old_records(tmp_path):
++    path = tmp_path / "svc.json"
++    _seed([
++        {"timestamp": (datetime.now() - timedelta(days=200)).isoformat(),
++         "text": "ancient", "prediction": "REAL", "confidence": 0.5,
++         "model": "m", "explanation": "", "top_words": []},
++        {"timestamp": (datetime.now() - timedelta(days=5)).isoformat(),
++         "text": "recent", "prediction": "REAL", "confidence": 0.5,
++         "model": "m", "explanation": "", "top_words": []},
++    ], path=path)
++    svc = HistoryService(str(path))
++    svc.save("current entry", "FAKE", 0.6, "m")
++    texts = [r["text"] for r in _load(path)]
++    assert "ancient" not in texts
++    assert "recent" in texts
++
++
++def test_history_service_age_rule_can_empty_all_seed_records(tmp_path):
++    path = tmp_path / "svc.json"
++    _seed([
++        {"timestamp": (datetime.now() - timedelta(days=400)).isoformat(),
++         "text": f"old-{i}", "prediction": "REAL", "confidence": 0.5,
++         "model": "m", "explanation": "", "top_words": []}
++        for i in range(30)
++    ], path=path)
++    svc = HistoryService(str(path))
++    svc.save("only survivor", "REAL", 0.9, "m")
++    data = _load(path)
++    assert len(data) == 1
++    assert data[0]["text"] == "only survivor"
++
++
++def test_save_prediction_applies_age_then_count():
++    old = [_record_aged(150, f"old-{i}") for i in range(40)]
++    recent = _dated_records(480)
++    _seed(old + recent)
++    utils.save_prediction("combined rule article text", "m", "REAL", 0.7)
++    data = _load()
++    previews = [r["text_preview"] for r in data]
++    assert not any(p.startswith("old-") for p in previews)
++    assert len(data) == 481
++
++
++def test_save_prediction_combined_rules_hit_count_after_age():
++    old = [_record_aged(150, f"old-{i}") for i in range(40)]
++    recent = _dated_records(600)
++    _seed(old + recent)
++    utils.save_prediction("combined overflow article", "m", "FAKE", 0.7)
++    data = _load()
++    previews = [r["text_preview"] for r in data]
++    assert len(data) == 500
++    assert not any(p.startswith("old-") for p in previews)
++    assert previews[-1] == "combined overflow article"
++
++
++def test_history_service_combined_age_and_count(tmp_path):
++    path = tmp_path / "svc.json"
++    old = [
++        {"timestamp": (datetime.now() - timedelta(days=200)).isoformat(),
++         "text": f"old-{i}", "prediction": "REAL", "confidence": 0.5,
++         "model": "m", "explanation": "", "top_words": []}
++        for i in range(30)
++    ]
++    recent = _dated_records(560, key="text")
++    _seed(old + recent, path=path)
++    svc = HistoryService(str(path))
++    svc.save("combined service article", "REAL", 0.6, "m")
++    texts = [r["text"] for r in _load(path)]
++    assert len(texts) == 500
++    assert not any(t.startswith("old-") for t in texts)
++    assert texts[-1] == "combined service article"
++
++
++def test_save_prediction_honours_record_cap_env_override():
++    os.environ["MAX_HISTORY_RECORDS"] = "5"
++    _seed(_dated_records(10))
++    utils.save_prediction("override article text body", "m", "REAL", 0.8)
++    assert len(_load()) == 5
++
++
++def test_save_prediction_honours_age_cap_env_override():
++    os.environ["MAX_HISTORY_AGE_DAYS"] = "3"
++    _seed([
++        _record_aged(5, "outside-window"),
++        _record_aged(1, "inside-window"),
++    ])
++    utils.save_prediction("override age article body", "m", "REAL", 0.8)
++    previews = [r["text_preview"] for r in _load()]
++    assert "outside-window" not in previews
++    assert "inside-window" in previews
++
++
++def test_history_service_honours_env_override(tmp_path):
++    os.environ["MAX_HISTORY_RECORDS"] = "4"
++    path = tmp_path / "svc.json"
++    _seed(_dated_records(10, key="text"), path=path)
++    svc = HistoryService(str(path))
++    svc.save("env override service", "REAL", 0.5, "m")
++    assert len(_load(path)) == 4
++
++
++def test_env_override_takes_effect_between_two_writes():
++    _seed(_dated_records(10))
++    utils.save_prediction("first write no override", "m", "REAL", 0.8)
++    assert len(_load()) == 11
++    os.environ["MAX_HISTORY_RECORDS"] = "3"
++    utils.save_prediction("second write with override", "m", "REAL", 0.8)
++    assert len(_load()) == 3
+diff --git a/tests/test_history_store.py b/tests/test_history_store.py
+new file mode 100644
+index 0000000..5b6b006
+--- /dev/null
++++ b/tests/test_history_store.py
+@@ -0,0 +1,436 @@
++"""Unit coverage for the shared retention layer (``src.history_store``):
++``prune_records``, the ``HistoryStore`` object, the config surface and
++the atomic-write behaviour.  All fail before the layer exists.
++"""
++
++import json
++import os
++from datetime import datetime, timedelta
++
++import pytest
++
++from src.history_store import HistoryStore, set_time_source
++from src.history_store.config import (
++    MAX_HISTORY_AGE_DAYS,
++    MAX_HISTORY_RECORDS,
++    get_max_history_age_days,
++    get_max_history_records,
++)
++from src.history_store.retention import prune_records, would_evict
++
++
++NOW = datetime(2024, 6, 1, 12, 0, 0)
++
++
++def _record(offset_days=0, offset_seconds=0, **extra):
++    ts = NOW - timedelta(days=offset_days, seconds=offset_seconds)
++    rec = {"timestamp": ts.isoformat(), "prediction": "REAL", "confidence": 0.5}
++    rec.update(extra)
++    return rec
++
++
++@pytest.fixture(autouse=True)
++def _reset_retention_env():
++    saved = {
++        name: os.environ.get(name)
++        for name in ("MAX_HISTORY_RECORDS", "MAX_HISTORY_AGE_DAYS")
++    }
++    for name in saved:
++        os.environ.pop(name, None)
++    yield
++    for name, value in saved.items():
++        if value is None:
++            os.environ.pop(name, None)
++        else:
++            os.environ[name] = value
++
++
++@pytest.fixture(autouse=True)
++def _fixed_clock():
++    """Freeze the age-pruning clock to NOW via the documented
++    ``set_time_source`` hook so these tests are deterministic."""
++    set_time_source(lambda: NOW)
++    try:
++        yield
++    finally:
++        set_time_source(None)
++
++
++@pytest.fixture
++def target_path(tmp_path):
++    return tmp_path / "predictions.json"
++
++
++@pytest.fixture
++def store(target_path):
++    return HistoryStore(target_path)
++
++
++@pytest.fixture
++def _clean_shared_history_file():
++    """Reset the process-wide default history file around a test."""
++    from src.history_store.paths import HISTORY_FILE
++
++    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
++    if HISTORY_FILE.exists():
++        HISTORY_FILE.unlink()
++    yield HISTORY_FILE
++    if HISTORY_FILE.exists():
++        HISTORY_FILE.unlink()
++    for leftover in HISTORY_FILE.parent.glob("*.tmp"):
++        leftover.unlink()
++
++
++def test_default_record_cap_is_500():
++    assert MAX_HISTORY_RECORDS == 500
++
++
++def test_default_age_cap_is_90_days():
++    assert MAX_HISTORY_AGE_DAYS == 90
++
++
++def test_get_max_history_records_default():
++    assert get_max_history_records() == 500
++
++
++def test_get_max_history_age_days_default():
++    assert get_max_history_age_days() == 90
++
++
++def test_env_override_record_cap():
++    os.environ["MAX_HISTORY_RECORDS"] = "12"
++    assert get_max_history_records() == 12
++
++
++def test_env_override_age_cap():
++    os.environ["MAX_HISTORY_AGE_DAYS"] = "7"
++    assert get_max_history_age_days() == 7
++
++
++def test_env_override_blank_falls_back():
++    os.environ["MAX_HISTORY_RECORDS"] = "   "
++    assert get_max_history_records() == 500
++
++
++def test_env_override_non_integer_falls_back():
++    os.environ["MAX_HISTORY_RECORDS"] = "many"
++    assert get_max_history_records() == 500
++
++
++def test_env_override_float_string_falls_back():
++    os.environ["MAX_HISTORY_AGE_DAYS"] = "9.5"
++    assert get_max_history_age_days() == 90
++
++
++def test_env_override_zero_falls_back():
++    os.environ["MAX_HISTORY_RECORDS"] = "0"
++    assert get_max_history_records() == 500
++
++
++def test_env_override_negative_falls_back():
++    # below the "at least 1" floor -> ignored, default used
++    os.environ["MAX_HISTORY_RECORDS"] = "-5"
++    assert get_max_history_records() == 500
++    os.environ["MAX_HISTORY_AGE_DAYS"] = "-1"
++    assert get_max_history_age_days() == 90
++
++
++def test_prune_empty_list_returns_empty():
++    assert prune_records([], now=NOW) == []
++
++
++def test_prune_one_over_cap_drops_single_oldest():
++    recs = [_record(offset_seconds=1000 - i, idx=i) for i in range(51)]
++    out = prune_records(recs, max_records=50, max_age_days=365, now=NOW)
++    assert len(out) == 50
++    kept = {r["idx"] for r in out}
++    assert 0 not in kept
++    assert 50 in kept
++
++
++def test_prune_many_over_cap_drops_the_oldest_block():
++    recs = [_record(offset_seconds=5000 - i, idx=i) for i in range(200)]
++    out = prune_records(recs, max_records=120, max_age_days=365, now=NOW)
++    assert len(out) == 120
++    kept = [r["idx"] for r in out]
++    assert kept == list(range(80, 200))
++
++
++def test_prune_uses_default_cap_when_not_supplied():
++    recs = [_record(offset_seconds=100000 - i, idx=i) for i in range(640)]
++    out = prune_records(recs, max_age_days=100000, now=NOW)
++    assert len(out) == 500
++    assert out[0]["idx"] == 140
++    assert out[-1]["idx"] == 639
++
++
++def test_prune_result_is_oldest_first():
++    recs = [_record(offset_seconds=i, idx=i) for i in range(30)]
++    out = prune_records(recs, max_records=10, max_age_days=365, now=NOW)
++    times = [r["timestamp"] for r in out]
++    assert times == sorted(times)
++
++
++def test_prune_does_not_mutate_input():
++    recs = [_record(offset_seconds=1000 - i, idx=i) for i in range(60)]
++    snapshot = list(recs)
++    prune_records(recs, max_records=10, max_age_days=365, now=NOW)
++    assert recs == snapshot
++    assert len(recs) == 60
++
++
++def test_prune_stable_for_identical_timestamps():
++    recs = [_record(offset_seconds=0, idx=i) for i in range(20)]
++    out = prune_records(recs, max_records=5, max_age_days=365, now=NOW)
++    assert [r["idx"] for r in out] == [15, 16, 17, 18, 19]
++
++
++def test_prune_drops_record_older_than_age_cap():
++    recs = [_record(offset_days=200, idx="old"), _record(offset_days=1, idx="new")]
++    out = prune_records(recs, max_records=100, now=NOW)
++    assert [r["idx"] for r in out] == ["new"]
++
++
++def test_prune_keeps_record_just_under_age_cap():
++    recs = [_record(offset_days=89, idx="keep")]
++    out = prune_records(recs, max_records=100, now=NOW)
++    assert [r["idx"] for r in out] == ["keep"]
++
++
++def test_prune_keeps_record_exactly_at_age_cap():
++    recs = [_record(offset_days=90, idx="edge")]
++    out = prune_records(recs, max_records=100, now=NOW)
++    assert [r["idx"] for r in out] == ["edge"]
++
++
++def test_prune_drops_record_one_second_past_age_cap():
++    recs = [_record(offset_days=90, offset_seconds=1, idx="gone")]
++    out = prune_records(recs, max_records=100, now=NOW)
++    assert out == []
++
++
++def test_prune_age_rule_independent_of_count_rule():
++    recs = [_record(offset_days=200, idx=i) for i in range(3)]
++    recs += [_record(offset_days=1, idx="fresh")]
++    out = prune_records(recs, max_records=1000, max_age_days=90, now=NOW)
++    assert [r["idx"] for r in out] == ["fresh"]
++
++
++def test_prune_age_then_count_combination():
++    old = [_record(offset_days=120, idx=f"old{i}") for i in range(10)]
++    recent = [_record(offset_days=1, offset_seconds=100 - i, idx=f"r{i}")
++              for i in range(10)]
++    out = prune_records(old + recent, max_records=4, max_age_days=90, now=NOW)
++    assert len(out) == 4
++    assert all(r["idx"].startswith("r") for r in out)
++
++
++def test_prune_all_records_expired_returns_empty():
++    recs = [_record(offset_days=365, idx=i) for i in range(5)]
++    assert prune_records(recs, now=NOW) == []
++
++
++def test_prune_none_timestamp_treated_as_now():
++    recs = [{"idx": "none", "timestamp": None}]
++    out = prune_records(recs, max_records=100, max_age_days=1, now=NOW)
++    assert [r["idx"] for r in out] == ["none"]
++
++
++def test_prune_replaces_unparseable_timestamp_string_with_now():
++    # unparseable timestamp -> survivor carries a real parseable one (now),
++    # and the caller's own dict is left untouched
++    original = {"idx": "junk", "timestamp": "last thursday"}
++    out = prune_records([original], max_records=100, max_age_days=1, now=NOW)
++    assert [r["idx"] for r in out] == ["junk"]
++    assert out[0]["timestamp"] == NOW.isoformat()
++    datetime.fromisoformat(out[0]["timestamp"])
++    assert original["timestamp"] == "last thursday"
++
++
++def test_prune_without_now_uses_the_installed_clock():
++    # no now= argument: prune_records must read "now" from the same clock
++    # HistoryStore does, which set_time_source has frozen to NOW here.
++    recent = {"timestamp": NOW.isoformat(), "idx": "live"}
++    stale = {"timestamp": (NOW - timedelta(days=400)).isoformat(), "idx": "stale"}
++    out = prune_records([stale, recent])
++    assert [r["idx"] for r in out] == ["live"]
++
++
++def test_set_time_source_none_restores_the_system_clock():
++    set_time_source(lambda: NOW)              # frozen far in the past
++    set_time_source(None)                     # ... and then restored
++    # a record the real clock would call "just written" is not expired
++    fresh = {"timestamp": datetime.now().isoformat(), "idx": "fresh"}
++    assert prune_records([fresh]) == [fresh]
++
++
++def test_would_evict_counts_removed_records():
++    recs = [_record(offset_seconds=1000 - i) for i in range(60)]
++    assert would_evict(recs, max_records=50, max_age_days=365, now=NOW) == 10
++
++
++def test_store_read_missing_file_returns_empty(store):
++    assert store.read() == []
++
++
++def test_store_read_corrupt_file_returns_empty(tmp_path):
++    path = tmp_path / "predictions.json"
++    path.write_text("{ not json", encoding="utf-8")
++    assert HistoryStore(path).read() == []
++
++
++def test_store_read_does_not_prune(tmp_path):
++    path = tmp_path / "predictions.json"
++    payload = [_record(offset_days=500, idx=i) for i in range(3)]
++    path.write_text(json.dumps(payload), encoding="utf-8")
++    assert len(HistoryStore(path).read()) == 3
++
++
++def test_store_append_creates_file(store, target_path):
++    store.append({"timestamp": NOW.isoformat(), "prediction": "REAL"})
++    assert target_path.exists()
++    assert len(store.read()) == 1
++
++
++def test_store_append_adds_missing_timestamp(store):
++    store.append({"prediction": "REAL"})
++    written = store.read()
++    assert written[0]["timestamp"] == NOW.isoformat()
++
++
++def test_store_append_keeps_caller_timestamp(store):
++    supplied = (NOW - timedelta(days=2)).isoformat()
++    store.append({"prediction": "REAL", "timestamp": supplied})
++    assert store.read()[0]["timestamp"] == supplied
++
++
++def test_store_append_enforces_count_cap(store):
++    os.environ["MAX_HISTORY_RECORDS"] = "5"
++    for i in range(12):
++        store.append(_record(offset_seconds=100 - i, idx=i))
++    assert len(store.read()) == 5
++
++
++def test_store_append_enforces_age_cap(store):
++    store.write([_record(offset_days=200, idx="old")])
++    store.append(_record(offset_days=1, idx="new"))
++    assert [r["idx"] for r in store.read()] == ["new"]
++
++
++def test_store_write_prunes_before_persisting(store):
++    os.environ["MAX_HISTORY_RECORDS"] = "10"
++    recs = [_record(offset_seconds=500 - i, idx=i) for i in range(40)]
++    store.write(recs)
++    assert len(store.read()) == 10
++
++
++def test_store_write_persists_oldest_first(store):
++    recs = [_record(offset_seconds=i, idx=i) for i in range(6)]
++    store.write(list(reversed(recs)))
++    idxs = [r["idx"] for r in store.read()]
++    assert idxs == [5, 4, 3, 2, 1, 0]
++
++
++def test_store_clear_empties_file(store):
++    store.append({"timestamp": NOW.isoformat(), "idx": 1})
++    store.clear()
++    assert store.read() == []
++
++
++def test_store_clear_on_absent_history_yields_empty_read(store):
++    store.clear()
++    assert store.read() == []
++
++
++def test_store_with_no_arguments_uses_the_shared_history_file(_clean_shared_history_file):
++    shared = _clean_shared_history_file
++    HistoryStore().append({"timestamp": NOW.isoformat(), "idx": 1})
++    assert shared.exists()
++    assert HistoryStore().read()[0]["idx"] == 1
++
++
++def test_store_accepts_string_path(tmp_path):
++    target = tmp_path / "as_str.json"
++    HistoryStore(str(target)).append({"timestamp": NOW.isoformat(), "idx": 1})
++    assert target.exists()
++
++
++def test_repeated_writes_leave_no_temp_files_and_a_complete_history_file(store, target_path):
++    # Black box: after many writes, no leftover temp file and the history
++    # file is always one complete parseable array with every record.
++    for i in range(25):
++        store.append(_record(offset_seconds=25 - i, idx=i))
++
++    assert list(target_path.parent.glob("*.tmp")) == []
++
++    data = json.loads(target_path.read_text(encoding="utf-8"))
++    assert isinstance(data, list)
++    assert len(data) == 25
++    assert [r["idx"] for r in data] == list(range(25))  # oldest-first, none lost
++
++
++def test_append_backfills_missing_timestamp_on_a_preexisting_record(store, target_path):
++    target_path.write_text(
++        json.dumps([
++            {"prediction": "REAL", "confidence": 0.5},          # no timestamp key
++            {"timestamp": None, "prediction": "FAKE", "confidence": 0.9},
++        ]),
++        encoding="utf-8",
++    )
++    store.append({"prediction": "REAL", "confidence": 0.1})
++
++    written = store.read()
++    assert len(written) == 3
++    for record in written:
++        stamped = record["timestamp"]
++        assert isinstance(stamped, str) and stamped
++        # every persisted record now has a parseable timestamp
++        assert isinstance(datetime.fromisoformat(stamped), datetime)
++
++
++def test_write_replaces_content_rather_than_appending(store):
++    store.write([_record(offset_seconds=1, idx="first")])
++    store.write([_record(offset_seconds=2, idx="second")])
++    written = store.read()
++    assert len(written) == 1
++    assert written[0]["idx"] == "second"
++
++
++def test_atomic_write_json_helper_creates_parent_dirs(tmp_path):
++    from src.history_store.atomic import atomic_write_json
++
++    nested = tmp_path / "deep" / "nested" / "predictions.json"
++    atomic_write_json(nested, [{"idx": 1}])
++    assert nested.exists()
++    assert json.loads(nested.read_text(encoding="utf-8")) == [{"idx": 1}]
++
++
++def test_atomic_write_json_failed_write_keeps_the_previous_file_intact(tmp_path, monkeypatch):
++    # Failure path of the "only ever observed complete" promise: force the
++    # write of B to raise; A must survive on disk byte-for-byte, no temp.
++    import builtins
++    from src.history_store.atomic import atomic_write_json
++
++    target = tmp_path / "predictions.json"
++    a = [{"timestamp": "2024-01-01T00:00:00", "id": "A"}]
++    atomic_write_json(target, a)
++    bytes_a = target.read_bytes()
++
++    real_open = builtins.open
++    here = str(tmp_path)
++
++    def sabotaged_open(file, mode="r", *args, **kwargs):
++        handle = real_open(file, mode, *args, **kwargs)
++        if any(c in str(mode) for c in "wxa") and str(file).startswith(here):
++            handle.close()
++            raise OSError("injected mid-write failure")
++        return handle
++
++    monkeypatch.setattr(builtins, "open", sabotaged_open)
++    with pytest.raises(OSError):
++        atomic_write_json(target, [{"id": "B"}])
++    monkeypatch.undo()
++
++    assert target.read_bytes() == bytes_a
++    assert json.loads(target.read_text(encoding="utf-8")) == a
++    assert list(tmp_path.glob("*.tmp")) == []
+diff --git a/tests/test_history_writers_delegation.py b/tests/test_history_writers_delegation.py
+new file mode 100644
+index 0000000..5109133
+--- /dev/null
++++ b/tests/test_history_writers_delegation.py
+@@ -0,0 +1,324 @@
++"""Both history writers obey one retention policy and route through one
++store.  Every test is black box: it drives a real writer or reader
++through its public entry point (``save_prediction`` / ``load_history`` /
++``clear_history`` or the matching ``HistoryService`` methods) and
++inspects only ``history/predictions.json`` or the value returned.  A
++writer keeping its own private, non-pruning file would fail these.
++"""
++
++import json
++import os
++from datetime import datetime, timedelta
++
++import pytest
++
++from src import utils
++from src.services.history_service import HistoryService
++
++
++HISTORY_FILE = utils.HISTORY_FILE
++
++
++@pytest.fixture(autouse=True)
++def _clean_history_file():
++    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
++    if HISTORY_FILE.exists():
++        HISTORY_FILE.unlink()
++    yield
++    if HISTORY_FILE.exists():
++        HISTORY_FILE.unlink()
++    for leftover in HISTORY_FILE.parent.glob("*.tmp"):
++        leftover.unlink()
++
++
++@pytest.fixture(autouse=True)
++def _clean_env():
++    names = ("MAX_HISTORY_RECORDS", "MAX_HISTORY_AGE_DAYS")
++    saved = {n: os.environ.get(n) for n in names}
++    for n in names:
++        os.environ.pop(n, None)
++    yield
++    for n, v in saved.items():
++        if v is None:
++            os.environ.pop(n, None)
++        else:
++            os.environ[n] = v
++
++
++# -- writer adapters: one append to the shared history file ----------------
++
++def _write_via_utils(text):
++    utils.save_prediction(text, "model", "REAL", 0.5)
++
++
++def _write_via_service(text):
++    HistoryService(str(HISTORY_FILE)).save(text, "REAL", 0.5, "model")
++
++
++WRITERS = [
++    pytest.param(_write_via_utils, id="utils.save_prediction"),
++    pytest.param(_write_via_service, id="HistoryService.save"),
++]
++
++
++# -- seeding helpers ------------------------------------------------------
++
++def _seed(records):
++    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
++    HISTORY_FILE.write_text(json.dumps(records), encoding="utf-8")
++
++
++def _recent(count, *, start_days_ago=10):
++    base = datetime.now() - timedelta(days=start_days_ago)
++    return [
++        {"timestamp": (base + timedelta(seconds=i)).isoformat(),
++         "prediction": "REAL", "confidence": 0.5}
++        for i in range(count)
++    ]
++
++
++def _aged(days):
++    return {"timestamp": (datetime.now() - timedelta(days=days)).isoformat(),
++            "prediction": "REAL", "confidence": 0.5}
++
++
++def _load():
++    return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
++
++
++def _times(records):
++    return [r["timestamp"] for r in records]
++
++
++# -- count cap ----------------------------------------------------------
++
++@pytest.mark.parametrize("write_one", WRITERS)
++def test_writer_caps_file_at_five_hundred(write_one):
++    _seed(_recent(600))
++    write_one("a fresh article body text")
++    assert len(_load()) == 500
++
++
++@pytest.mark.parametrize("write_one", WRITERS)
++def test_writer_evicts_the_oldest_records_first(write_one):
++    seed = _recent(560)
++    _seed(seed)
++    write_one("a fresh article body text")
++    kept = _load()
++    assert len(kept) == 500
++    # 560 seeded + 1 new = 561; the 61 earliest seeded records are dropped
++    seed_times = sorted(r["timestamp"] for r in seed)
++    assert min(_times(kept)) == seed_times[61]
++
++
++@pytest.mark.parametrize("write_one", WRITERS)
++def test_writer_result_is_sorted_oldest_first(write_one):
++    seed = _recent(520)
++    _seed(list(reversed(seed)))
++    write_one("a fresh article body text")
++    times = _times(_load())
++    assert times == sorted(times)
++
++
++@pytest.mark.parametrize("write_one", WRITERS)
++def test_writer_below_cap_still_trims_nothing_but_stays_sorted(write_one):
++    seed = _recent(30)
++    _seed(list(reversed(seed)))
++    write_one("a fresh article body text")
++    loaded = _load()
++    assert len(loaded) == 31
++    assert _times(loaded) == sorted(_times(loaded))
++
++
++# -- age cap ----------------------------------------------------------
++
++@pytest.mark.parametrize("write_one", WRITERS)
++def test_writer_drops_records_older_than_ninety_days(write_one):
++    _seed([_aged(200), _aged(120), _aged(10)])
++    write_one("a current article body text")
++    loaded = _load()
++    assert len(loaded) == 2
++    cutoff = datetime.now() - timedelta(days=90)
++    assert all(datetime.fromisoformat(t) >= cutoff for t in _times(loaded))
++
++
++@pytest.mark.parametrize("write_one", WRITERS)
++def test_writer_age_rule_can_empty_every_seeded_record(write_one):
++    _seed([_aged(365) for _ in range(25)])
++    write_one("the only survivor article")
++    assert len(_load()) == 1
++
++
++# -- environment overrides ------------------------------------------------
++
++@pytest.mark.parametrize("write_one", WRITERS)
++def test_writer_honours_record_cap_environment_override(write_one):
++    os.environ["MAX_HISTORY_RECORDS"] = "6"
++    _seed(_recent(20))
++    write_one("an override article body text")
++    assert len(_load()) == 6
++
++
++@pytest.mark.parametrize("write_one", WRITERS)
++def test_writer_honours_age_cap_environment_override(write_one):
++    os.environ["MAX_HISTORY_AGE_DAYS"] = "3"
++    _seed([_aged(9), _aged(1)])
++    write_one("an override article body text")
++    loaded = _load()
++    assert len(loaded) == 2
++    cutoff = datetime.now() - timedelta(days=3)
++    assert all(datetime.fromisoformat(t) >= cutoff for t in _times(loaded))
++
++
++# -- the two writers agree with each other ------------------------------
++
++def test_both_writers_reach_the_same_count_from_the_same_start():
++    seed = _recent(640)
++
++    _seed(list(seed))
++    _write_via_utils("article via utils")
++    count_utils = len(_load())
++
++    HISTORY_FILE.unlink()
++    _seed(list(seed))
++    _write_via_service("article via service")
++    count_service = len(_load())
++
++    assert count_utils == count_service == 500
++
++
++def test_both_writers_apply_the_same_age_cutoff():
++    seed = [_aged(200), _aged(100), _aged(80), _aged(5)]
++
++    _seed(list(seed))
++    _write_via_utils("article via utils")
++    survivors_utils = len(_load())
++
++    HISTORY_FILE.unlink()
++    _seed(list(seed))
++    _write_via_service("article via service")
++    survivors_service = len(_load())
++
++    # only the 80-day and 5-day seeds survive, plus the new record
++    assert survivors_utils == survivors_service == 3
++
++
++# -- one shared store: a write through one writer is seen, already pruned,
++#    through the other writer's read path. Only passes if both share the
++#    same underlying store.
++
++def _service_load():
++    return HistoryService(str(HISTORY_FILE)).load()
++
++
++def test_utils_writes_are_visible_and_pruned_through_history_service_read():
++    os.environ["MAX_HISTORY_RECORDS"] = "10"
++    for i in range(25):
++        _write_via_utils(f"utils article number {i}")
++
++    via_service = _service_load()
++    via_utils = utils.load_history()
++    assert len(via_service) == 10          # pruning happened
++    assert via_service == via_utils        # and both read paths agree
++
++
++def test_history_service_writes_are_visible_and_pruned_through_utils_read():
++    os.environ["MAX_HISTORY_RECORDS"] = "8"
++    svc = HistoryService(str(HISTORY_FILE))
++    for i in range(20):
++        svc.save(f"service article number {i}", "REAL", 0.5, "model")
++
++    via_utils = utils.load_history()
++    assert len(via_utils) == 8
++    assert via_utils == svc.load()
++
++
++def test_age_pruning_by_one_writer_is_seen_by_the_other():
++    _seed([_aged(200), _aged(150)])          # both well past the 90-day cap
++    _write_via_utils("a single fresh article")
++
++    via_service = _service_load()
++    assert len(via_service) == 1             # the two ancient seeds are gone
++    assert via_service == utils.load_history()
++
++
++def test_a_pruned_write_from_one_writer_replaces_what_the_other_reads():
++    # stale seed + capped burst via utils; the service read path shows the
++    # burst pruned and the stale record gone - only if one shared store.
++    os.environ["MAX_HISTORY_RECORDS"] = "12"
++    _seed([_aged(400)])
++    for i in range(30):
++        _write_via_utils(f"burst article {i}")
++
++    via_service = _service_load()
++    assert len(via_service) == 12
++    assert via_service == utils.load_history()
++    assert all(
++        datetime.fromisoformat(t) >= datetime.now() - timedelta(days=90)
++        for t in _times(via_service)
++    )
++
++
++def test_write_read_and_clear_all_cross_between_the_two_writer_paths():
++    # write, read AND clear share one store: what one writer path does is
++    # at once visible through the other, retention already applied.
++    os.environ["MAX_HISTORY_RECORDS"] = "5"
++
++    # write past the cap via utils; read the pruned result via the service
++    _seed(_recent(20))
++    for i in range(12):
++        _write_via_utils(f"utils write {i}")
++    assert len(_service_load()) == 5
++    assert _service_load() == utils.load_history()
++
++    # write past the cap via the service; read via utils
++    HISTORY_FILE.unlink()
++    svc = HistoryService(str(HISTORY_FILE))
++    for i in range(12):
++        svc.save(f"service write {i}", "REAL", 0.5, "model")
++    assert len(utils.load_history()) == 5
++    assert utils.load_history() == svc.load()
++
++    # clear via the service -> utils read path sees it empty
++    svc.clear()
++    assert utils.load_history() == []
++
++    # clear via utils -> service read path sees it empty
++    _write_via_utils("one more before clearing")
++    assert len(_service_load()) == 1
++    utils.clear_history()
++    assert _service_load() == []
++
++
++# -- read + clear entry points route through the shared store too, each
++#    failing before it exists: both read paths normalise a non-array file
++#    to [], utils clear writes into a missing dir (the store makes
++#    parents), and both save paths cap + atomically rewrite.
++
++def test_non_array_history_file_reads_as_empty_through_both_writer_paths():
++    HISTORY_FILE.write_text('{"not": "a list"}', encoding="utf-8")
++    assert utils.load_history() == []
++    assert HistoryService(str(HISTORY_FILE)).load() == []
++
++
++def test_clear_history_via_utils_recreates_a_missing_history_dir():
++    import shutil
++    if HISTORY_FILE.parent.exists():
++        shutil.rmtree(HISTORY_FILE.parent)
++    utils.clear_history()
++    assert HISTORY_FILE.exists()
++    assert json.loads(HISTORY_FILE.read_text(encoding="utf-8")) == []
++
++
++def test_both_writers_prune_and_write_atomically_black_box():
++    for writer in (_write_via_utils, _write_via_service):
++        if HISTORY_FILE.exists():
++            HISTORY_FILE.unlink()
++        os.environ["MAX_HISTORY_RECORDS"] = "7"
++        _seed(_recent(40))
++        writer("a fresh article body text")
++
++        assert list(HISTORY_FILE.parent.glob("*.tmp")) == []
++        data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
++        assert isinstance(data, list) and len(data) == 7
++        assert _times(data) == sorted(_times(data))

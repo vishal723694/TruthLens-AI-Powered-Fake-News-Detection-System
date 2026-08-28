@@ -7,10 +7,18 @@ import json
 from datetime import datetime
 import joblib
 
+from src.history_store import HistoryStore
+from src.history_store.paths import HISTORY_DIR as _SHARED_HISTORY_DIR
+from src.history_store.paths import HISTORY_FILE as _SHARED_HISTORY_FILE
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 MODELS_DIR = BASE_DIR / "models"
-HISTORY_DIR = BASE_DIR / "history"
-HISTORY_FILE = HISTORY_DIR / "predictions.json"
+
+# History I/O is now owned by the shared, retention-aware store; these
+# names stay for backwards compatibility and point at the same file the
+# store uses so every writer agrees on one location.
+HISTORY_DIR = _SHARED_HISTORY_DIR
+HISTORY_FILE = _SHARED_HISTORY_FILE
 
 
 def ensure_directories():
@@ -53,15 +61,12 @@ def is_valid_input(text):
     return True, None
 
 
-def load_history():
-    if not HISTORY_FILE.exists():
-        return []
+def _history_store():
+    return HistoryStore(HISTORY_FILE)
 
-    try:
-        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return []
+
+def load_history():
+    return _history_store().read()
 
 
 def save_prediction(
@@ -72,8 +77,6 @@ def save_prediction(
     top_words=None,
     human_explanation=""
 ):
-    history = load_history()
-
     record = {
         "timestamp": datetime.now().isoformat(),
         "text_preview": text[:200],
@@ -84,12 +87,11 @@ def save_prediction(
         "human_explanation": human_explanation,
     }
 
-    history.append(record)
-
-    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(history, f, indent=2, ensure_ascii=False)
+    # The shared store appends the record, then trims the file back down
+    # to the retention limits (record count and record age) before
+    # writing it atomically.
+    _history_store().append(record)
 
 
 def clear_history():
-    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump([], f)
+    _history_store().clear()

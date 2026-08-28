@@ -4,6 +4,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List
 
+from src.history_store import HistoryStore
+
 
 class HistoryService:
     """
@@ -15,15 +17,15 @@ class HistoryService:
         self.history_file = Path(history_file)
         self.history_file.parent.mkdir(parents=True, exist_ok=True)
 
+        # All reads and writes go through the shared retention-aware
+        # store so this service and ``src.utils`` cannot diverge.
+        self._store = HistoryStore(self.history_file)
+
         if not self.history_file.exists():
-            self.history_file.write_text("[]", encoding="utf-8")
+            self._store.clear()
 
     def load(self) -> List[Dict]:
-        try:
-            with open(self.history_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return []
+        return self._store.read()
 
     def save(
         self,
@@ -34,9 +36,10 @@ class HistoryService:
         explanation="",
         top_words=None,
     ):
-        history = self.load()
-
-        history.append(
+        # The record shape recorded here is unchanged; the store only
+        # appends it and then enforces the count and age retention
+        # limits on the whole file before writing it atomically.
+        self._store.append(
             {
                 "timestamp": datetime.now().isoformat(),
                 "text": text,
@@ -48,12 +51,8 @@ class HistoryService:
             }
         )
 
-        with open(self.history_file, "w", encoding="utf-8") as f:
-            json.dump(history, f, indent=4)
-
     def clear(self):
-        with open(self.history_file, "w", encoding="utf-8") as f:
-            json.dump([], f)
+        self._store.clear()
 
     def total(self):
         return len(self.load())
