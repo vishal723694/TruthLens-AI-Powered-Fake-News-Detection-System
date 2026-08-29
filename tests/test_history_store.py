@@ -267,6 +267,8 @@ def test_set_time_source_none_restores_the_system_clock():
 def test_would_evict_counts_removed_records():
     recs = [_record(offset_seconds=1000 - i) for i in range(60)]
     assert would_evict(recs, max_records=50, max_age_days=365, now=NOW) == 10
+    aged = [_record(offset_days=200), _record(offset_days=200), _record(offset_days=5)]
+    assert would_evict(aged, max_records=100, max_age_days=90, now=NOW) == 2
 
 
 def test_store_read_missing_file_returns_empty(store):

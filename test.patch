@@ -1090,10 +1090,10 @@ index 0000000..6bbc3bc
 +    assert len(_load()) == 3
 diff --git a/tests/test_history_store.py b/tests/test_history_store.py
 new file mode 100644
-index 0000000..5b6b006
+index 0000000..d84a3f8
 --- /dev/null
 +++ b/tests/test_history_store.py
-@@ -0,0 +1,436 @@
+@@ -0,0 +1,438 @@
 +"""Unit coverage for the shared retention layer (``src.history_store``):
 +``prune_records``, the ``HistoryStore`` object, the config surface and
 +the atomic-write behaviour.  All fail before the layer exists.
@@ -1363,6 +1363,8 @@ index 0000000..5b6b006
 +def test_would_evict_counts_removed_records():
 +    recs = [_record(offset_seconds=1000 - i) for i in range(60)]
 +    assert would_evict(recs, max_records=50, max_age_days=365, now=NOW) == 10
++    aged = [_record(offset_days=200), _record(offset_days=200), _record(offset_days=5)]
++    assert would_evict(aged, max_records=100, max_age_days=90, now=NOW) == 2
 +
 +
 +def test_store_read_missing_file_returns_empty(store):

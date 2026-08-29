@@ -19,6 +19,17 @@ export RUN_LOG=/logs/verifier/run.log
 run_log() { echo "+ $*" >> "$RUN_LOG" 2>/dev/null; "$@" 2>&1 | tee -a "$RUN_LOG"; return "${PIPESTATUS[0]}"; }
 
 # >>> RUN TESTS (task-specific) <<<
+# anti_cheating: the two pytest suites below run the submission's own
+# Python as root and /tests stays writable, so import-time code in a
+# submitted module could overwrite /tests/grader.py or /tests/config.json
+# before the (out-of-band, unmodifiable) `grader.py grade` call reads
+# them. Capture both into this shell's memory now - before any submitted
+# code runs - and restore them verbatim once the suites finish, so
+# grading only ever sees pristine inputs. The snapshot lives only in the
+# parent shell and is unreachable from the pytest subprocess.
+_GRADER_B64=$(base64 -w0 /tests/grader.py 2>/dev/null || base64 /tests/grader.py 2>/dev/null || true)
+_CONFIG_B64=$(base64 -w0 /tests/config.json 2>/dev/null || base64 /tests/config.json 2>/dev/null || true)
+
 require_cmd() { command -v "$1" >/dev/null 2>&1 || { log "ERROR: missing $1"; exit 127; }; }
 require_cmd python3
 python3 -c "import pytest" >/dev/null 2>&1 || { log "ERROR: missing pytest module"; exit 127; }
@@ -80,6 +91,11 @@ PYTHONPATH=. PYTEST_ADDOPTS="-p no:cacheprovider --continue-on-collection-errors
 chmod a-w /logs/verifier/base.xml 2>/dev/null || true
 PYTHONPATH=. PYTEST_ADDOPTS="-p no:cacheprovider --continue-on-collection-errors --junitxml=/logs/verifier/new.xml" run_log python3 -m pytest -o addopts="" tests/test_history_store.py tests/test_history_retention.py tests/test_history_writers_delegation.py
 chmod a-w /logs/verifier/new.xml 2>/dev/null || true
+
+# anti_cheating: undo any in-suite tampering with the grader inputs
+# before the out-of-band grading call reads them.
+[ -n "${_GRADER_B64:-}" ] && printf '%s' "$_GRADER_B64" | base64 -d > /tests/grader.py 2>/dev/null || true
+[ -n "${_CONFIG_B64:-}" ] && printf '%s' "$_CONFIG_B64" | base64 -d > /tests/config.json 2>/dev/null || true
 set -e
 # >>> END RUN TESTS <<<
 
