@@ -407,10 +407,9 @@ def test_atomic_write_json_helper_creates_parent_dirs(tmp_path):
     assert json.loads(nested.read_text(encoding="utf-8")) == [{"idx": 1}]
 
 
-def test_atomic_write_json_failed_write_keeps_the_previous_file_intact(tmp_path, monkeypatch):
-    # Failure path of the "only ever observed complete" promise: force the
-    # write of B to raise; A must survive on disk byte-for-byte, no temp.
-    import builtins
+def test_atomic_write_json_failed_write_keeps_the_previous_file_intact(tmp_path):
+    # No file-API patching: an unserialisable payload makes the write
+    # raise, so this holds for open / io / os.open / tempfile alike.
     from src.history_store.atomic import atomic_write_json
 
     target = tmp_path / "predictions.json"
@@ -418,21 +417,8 @@ def test_atomic_write_json_failed_write_keeps_the_previous_file_intact(tmp_path,
     atomic_write_json(target, a)
     bytes_a = target.read_bytes()
 
-    real_open = builtins.open
-    here = str(tmp_path)
-
-    def sabotaged_open(file, mode="r", *args, **kwargs):
-        handle = real_open(file, mode, *args, **kwargs)
-        if any(c in str(mode) for c in "wxa") and str(file).startswith(here):
-            handle.close()
-            raise OSError("injected mid-write failure")
-        return handle
-
-    monkeypatch.setattr(builtins, "open", sabotaged_open)
-    with pytest.raises(OSError):
-        atomic_write_json(target, [{"id": "B"}])
-    monkeypatch.undo()
+    with pytest.raises(Exception):
+        atomic_write_json(target, [{"id": object()}])
 
     assert target.read_bytes() == bytes_a
-    assert json.loads(target.read_text(encoding="utf-8")) == a
     assert list(tmp_path.glob("*.tmp")) == []

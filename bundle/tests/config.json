@@ -93,6 +93,8 @@
     "tests.test_history_writers_delegation.test_non_array_history_file_reads_as_empty_through_both_writer_paths",
     "tests.test_history_writers_delegation.test_utils_writes_are_visible_and_pruned_through_history_service_read",
     "tests.test_history_writers_delegation.test_write_read_and_clear_all_cross_between_the_two_writer_paths",
+    "tests.test_history_writers_delegation.test_writer_age_check_follows_the_shared_set_time_source[HistoryService.save]",
+    "tests.test_history_writers_delegation.test_writer_age_check_follows_the_shared_set_time_source[utils.save_prediction]",
     "tests.test_history_writers_delegation.test_writer_age_rule_can_empty_every_seeded_record[HistoryService.save]",
     "tests.test_history_writers_delegation.test_writer_age_rule_can_empty_every_seeded_record[utils.save_prediction]",
     "tests.test_history_writers_delegation.test_writer_below_cap_still_trims_nothing_but_stays_sorted[HistoryService.save]",

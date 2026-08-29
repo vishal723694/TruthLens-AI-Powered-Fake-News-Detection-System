@@ -89,13 +89,22 @@ PYTHONPATH=. PYTEST_ADDOPTS="-p no:cacheprovider --continue-on-collection-errors
 # report_integrity: lock this suite's report the instant it is written,
 # before the next suite (or anything else) gets a chance to touch it.
 chmod a-w /logs/verifier/base.xml 2>/dev/null || true
+# anti_cheating / report_integrity: chmod does not stop root, and the
+# next suite runs the submission's code as root - it could rewrite this
+# already-finished base.xml, which its own pytest session's integrity
+# hook cannot protect. Snapshot base.xml into this shell's memory now
+# (before that suite starts) and restore it verbatim before grading.
+_BASE_XML_B64=$(base64 -w0 /logs/verifier/base.xml 2>/dev/null || base64 /logs/verifier/base.xml 2>/dev/null || true)
 PYTHONPATH=. PYTEST_ADDOPTS="-p no:cacheprovider --continue-on-collection-errors --junitxml=/logs/verifier/new.xml" run_log python3 -m pytest -o addopts="" tests/test_history_store.py tests/test_history_retention.py tests/test_history_writers_delegation.py
 chmod a-w /logs/verifier/new.xml 2>/dev/null || true
 
-# anti_cheating: undo any in-suite tampering with the grader inputs
-# before the out-of-band grading call reads them.
+# anti_cheating: undo any in-suite tampering with the grader inputs and
+# with the earlier base.xml report before the out-of-band grading call
+# reads them. The snapshots live only in this parent shell and are
+# unreachable from the pytest subprocesses.
 [ -n "${_GRADER_B64:-}" ] && printf '%s' "$_GRADER_B64" | base64 -d > /tests/grader.py 2>/dev/null || true
 [ -n "${_CONFIG_B64:-}" ] && printf '%s' "$_CONFIG_B64" | base64 -d > /tests/config.json 2>/dev/null || true
+[ -n "${_BASE_XML_B64:-}" ] && printf '%s' "$_BASE_XML_B64" | base64 -d > /logs/verifier/base.xml 2>/dev/null || true
 set -e
 # >>> END RUN TESTS <<<
 

@@ -1090,10 +1090,10 @@ index 0000000..6bbc3bc
 +    assert len(_load()) == 3
 diff --git a/tests/test_history_store.py b/tests/test_history_store.py
 new file mode 100644
-index 0000000..d84a3f8
+index 0000000..17d2cf0
 --- /dev/null
 +++ b/tests/test_history_store.py
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,424 @@
 +"""Unit coverage for the shared retention layer (``src.history_store``):
 +``prune_records``, the ``HistoryStore`` object, the config surface and
 +the atomic-write behaviour.  All fail before the layer exists.
@@ -1503,10 +1503,9 @@ index 0000000..d84a3f8
 +    assert json.loads(nested.read_text(encoding="utf-8")) == [{"idx": 1}]
 +
 +
-+def test_atomic_write_json_failed_write_keeps_the_previous_file_intact(tmp_path, monkeypatch):
-+    # Failure path of the "only ever observed complete" promise: force the
-+    # write of B to raise; A must survive on disk byte-for-byte, no temp.
-+    import builtins
++def test_atomic_write_json_failed_write_keeps_the_previous_file_intact(tmp_path):
++    # No file-API patching: an unserialisable payload makes the write
++    # raise, so this holds for open / io / os.open / tempfile alike.
 +    from src.history_store.atomic import atomic_write_json
 +
 +    target = tmp_path / "predictions.json"
@@ -1514,30 +1513,17 @@ index 0000000..d84a3f8
 +    atomic_write_json(target, a)
 +    bytes_a = target.read_bytes()
 +
-+    real_open = builtins.open
-+    here = str(tmp_path)
-+
-+    def sabotaged_open(file, mode="r", *args, **kwargs):
-+        handle = real_open(file, mode, *args, **kwargs)
-+        if any(c in str(mode) for c in "wxa") and str(file).startswith(here):
-+            handle.close()
-+            raise OSError("injected mid-write failure")
-+        return handle
-+
-+    monkeypatch.setattr(builtins, "open", sabotaged_open)
-+    with pytest.raises(OSError):
-+        atomic_write_json(target, [{"id": "B"}])
-+    monkeypatch.undo()
++    with pytest.raises(Exception):
++        atomic_write_json(target, [{"id": object()}])
 +
 +    assert target.read_bytes() == bytes_a
-+    assert json.loads(target.read_text(encoding="utf-8")) == a
 +    assert list(tmp_path.glob("*.tmp")) == []
 diff --git a/tests/test_history_writers_delegation.py b/tests/test_history_writers_delegation.py
 new file mode 100644
-index 0000000..5109133
+index 0000000..ae3f006
 --- /dev/null
 +++ b/tests/test_history_writers_delegation.py
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,338 @@
 +"""Both history writers obey one retention policy and route through one
 +store.  Every test is black box: it drives a real writer or reader
 +through its public entry point (``save_prediction`` / ``load_history`` /
@@ -1862,3 +1848,17 @@ index 0000000..5109133
 +        data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
 +        assert isinstance(data, list) and len(data) == 7
 +        assert _times(data) == sorted(_times(data))
++
++
++@pytest.mark.parametrize("write_one", WRITERS)
++def test_writer_age_check_follows_the_shared_set_time_source(write_one):
++    # set_time_source only reaches a save path that routes its age check
++    # through the shared store.
++    from src.history_store import set_time_source
++    _seed(_recent(3, start_days_ago=1))
++    set_time_source(lambda: datetime.now() + timedelta(days=10000))
++    try:
++        write_one("a fresh article body text")
++    finally:
++        set_time_source(None)
++    assert _load() == []          # advanced clock ages out every record

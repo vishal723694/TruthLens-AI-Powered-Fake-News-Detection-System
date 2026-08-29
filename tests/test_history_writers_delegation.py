@@ -322,3 +322,17 @@ def test_both_writers_prune_and_write_atomically_black_box():
         data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
         assert isinstance(data, list) and len(data) == 7
         assert _times(data) == sorted(_times(data))
+
+
+@pytest.mark.parametrize("write_one", WRITERS)
+def test_writer_age_check_follows_the_shared_set_time_source(write_one):
+    # set_time_source only reaches a save path that routes its age check
+    # through the shared store.
+    from src.history_store import set_time_source
+    _seed(_recent(3, start_days_ago=1))
+    set_time_source(lambda: datetime.now() + timedelta(days=10000))
+    try:
+        write_one("a fresh article body text")
+    finally:
+        set_time_source(None)
+    assert _load() == []          # advanced clock ages out every record
