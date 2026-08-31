@@ -1,8 +1,8 @@
 from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
 
-from src.auth.routes import router as auth_router
 from .routes import router
+from .stats_routes import router as stats_router
 
 app = FastAPI(
     title="TruthLens API",
@@ -14,7 +14,7 @@ app = FastAPI(
 )
 
 app.include_router(router)
-app.include_router(auth_router)
+app.include_router(stats_router)
 
 
 def custom_openapi():
