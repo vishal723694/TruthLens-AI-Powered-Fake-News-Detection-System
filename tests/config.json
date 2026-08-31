@@ -62,6 +62,7 @@
     "tests.test_dashboard_stats_filters_api.test_filter_max_confidence_inclusive",
     "tests.test_dashboard_stats_filters_api.test_filter_min_confidence_inclusive",
     "tests.test_dashboard_stats_filters_api.test_filter_model_exact_match",
+    "tests.test_dashboard_stats_filters_api.test_filter_model_match_is_case_and_whitespace_sensitive",
     "tests.test_dashboard_stats_filters_api.test_filter_model_no_match_is_all_zeros",
     "tests.test_dashboard_stats_filters_api.test_filter_prediction_case_insensitive",
     "tests.test_dashboard_stats_filters_api.test_filter_start_is_inclusive_lower_bound",

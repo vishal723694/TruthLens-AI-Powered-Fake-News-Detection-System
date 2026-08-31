@@ -80,6 +80,17 @@ def test_filter_model_no_match_is_all_zeros(client):
     body = client.get("/history/stats", params={"model": "zeta"}).json()
     assert body == {"total": 0, "fake_count": 0, "real_count": 0, "average_confidence": 0.0}
 
+
+def test_filter_model_match_is_case_and_whitespace_sensitive(client):
+    _seed([
+        _record(model="alpha", prediction="FAKE", confidence=0.9),
+        _record(model="Alpha", prediction="REAL", confidence=0.5),
+        _record(model="alpha ", prediction="REAL", confidence=0.7),
+        _record(model=" alpha", prediction="FAKE", confidence=0.3),
+    ])
+    body = client.get("/history/stats", params={"model": "alpha"}).json()
+    assert body == {"total": 1, "fake_count": 1, "real_count": 0, "average_confidence": 0.9}
+
 def test_filter_prediction_case_insensitive(client):
     _seed([
         _record(prediction="FAKE", confidence=0.8),
