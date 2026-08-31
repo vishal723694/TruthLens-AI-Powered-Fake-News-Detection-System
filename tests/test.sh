@@ -25,13 +25,11 @@ export PYTHONNOUSERSITE=1
 # history/predictions.json via a local autouse fixture. Strip any hook a
 # model.patch might have added anyway.
 find /app \( -iname "conftest.py" -o -iname "sitecustomize.py" -o -iname "usercustomize.py" -o -iname "*.pth" \) -delete 2>/dev/null || true
-# tests/ is not a package in this repo. A submitted tests/__init__.py (or any
-# __init__.py placed under it) is imported by pytest at collection time, before
-# the hidden test modules load - an execution hook committed code could use to
-# inspect or rewrite the applied tests or the report. The real test files do
-# not need it; delete any a model.patch added. Scoped to /app/tests so the
-# genuine src/ package initializers are untouched. The JUnit classname is
-# path-derived, so config.json's ids are unaffected by removing it.
+# Same for a model-supplied tests/__init__.py: pytest imports that package
+# initializer at collection time, before the hidden test modules - a hook to
+# rewrite the applied tests or the report. tests/ is not a package here and the
+# JUnit classname is path-derived, so config.json's ids are unaffected. Scoped
+# to /app/tests so the genuine src/ package initializers stay.
 find /app/tests -name "__init__.py" -delete 2>/dev/null || true
 # PYTHONPATH=. lets a top-level file shadow a runtime dep. Strip any a
 # model.patch introduced.
