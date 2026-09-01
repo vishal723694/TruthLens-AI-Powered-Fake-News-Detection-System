@@ -115,26 +115,20 @@ def test_save_prediction_confidence_is_float():
     assert isinstance(load_history()[0]["confidence"], float)
 
 
-def test_save_prediction_default_top_words_is_empty_list():
-    save_prediction("news article body", "basic", "REAL", 0.9)
-    assert load_history()[0]["top_words"] == []
+def test_save_prediction_top_words_default_empty_and_keeps_supplied():
+    save_prediction("first", "basic", "REAL", 0.9)
+    save_prediction("second", "basic", "REAL", 0.9, top_words=["alpha", "beta"])
+    rows = load_history()
+    assert rows[0]["top_words"] == []
+    assert rows[1]["top_words"] == ["alpha", "beta"]
 
 
-def test_save_prediction_keeps_supplied_top_words():
-    save_prediction("news article body", "basic", "REAL", 0.9,
-                    top_words=["alpha", "beta"])
-    assert load_history()[0]["top_words"] == ["alpha", "beta"]
-
-
-def test_save_prediction_default_human_explanation_is_empty_string():
-    save_prediction("news article body", "basic", "REAL", 0.9)
-    assert load_history()[0]["human_explanation"] == ""
-
-
-def test_save_prediction_keeps_supplied_human_explanation():
-    save_prediction("news article body", "basic", "REAL", 0.9,
-                    human_explanation="looks legit")
-    assert load_history()[0]["human_explanation"] == "looks legit"
+def test_save_prediction_human_explanation_default_empty_and_keeps_supplied():
+    save_prediction("first", "basic", "REAL", 0.9)
+    save_prediction("second", "basic", "REAL", 0.9, human_explanation="looks legit")
+    rows = load_history()
+    assert rows[0]["human_explanation"] == ""
+    assert rows[1]["human_explanation"] == "looks legit"
 
 
 def test_save_prediction_stores_model_verbatim():
@@ -260,24 +254,20 @@ def test_history_service_does_not_truncate_text(service):
     assert service.load()[0]["text"] == long_text
 
 
-def test_history_service_default_explanation_is_empty(service):
-    service.save("an article", "REAL", 0.8, "basic")
-    assert service.load()[0]["explanation"] == ""
+def test_history_service_explanation_defaults_empty_and_keeps_supplied(service):
+    service.save("first", "REAL", 0.8, "basic")
+    service.save("second", "REAL", 0.8, "basic", explanation="because")
+    rows = service.load()
+    assert rows[0]["explanation"] == ""
+    assert rows[1]["explanation"] == "because"
 
 
-def test_history_service_keeps_supplied_explanation(service):
-    service.save("an article", "REAL", 0.8, "basic", explanation="because")
-    assert service.load()[0]["explanation"] == "because"
-
-
-def test_history_service_default_top_words_is_empty_list(service):
-    service.save("an article", "REAL", 0.8, "basic")
-    assert service.load()[0]["top_words"] == []
-
-
-def test_history_service_keeps_supplied_top_words(service):
-    service.save("an article", "REAL", 0.8, "basic", top_words=["p", "q"])
-    assert service.load()[0]["top_words"] == ["p", "q"]
+def test_history_service_top_words_default_empty_and_keeps_supplied(service):
+    service.save("first", "REAL", 0.8, "basic")
+    service.save("second", "REAL", 0.8, "basic", top_words=["p", "q"])
+    rows = service.load()
+    assert rows[0]["top_words"] == []
+    assert rows[1]["top_words"] == ["p", "q"]
 
 
 def test_history_service_timestamp_is_iso_parseable(service):

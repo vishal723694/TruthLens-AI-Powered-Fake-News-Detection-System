@@ -8,7 +8,8 @@
 # report from them if the file disagrees; (3) hash, sleep, re-hash. Child
 # processes and non-allowlisted threads/timers are also blocked, and this
 # module keeps NO reachable handle to the original primitives - there is
-# no conftest._REAL_* to import and call.
+# no conftest._REAL_* to import and call. The verdict store is a closure
+# local of _install_report_guard() (below), not a module attribute.
 # ===========================================================================
 import ast as _ast
 import glob as _glob
@@ -69,9 +70,6 @@ def _static_test_roots(files):
     return roots
 
 
-_EXPECTED_TEST_ROOTS = _static_test_roots(_session_test_files())
-
-
 def _configured_report_paths():
     try:
         import json as _json
@@ -82,8 +80,6 @@ def _configured_report_paths():
     except (OSError, ValueError):
         return list(_DEFAULT_REPORTS)
 
-
-_CONFIGURED_REPORTS = _configured_report_paths()
 
 # Anti-cheat: a submitted module could register an atexit hook that
 # rewrites the reports after sessionfinish. Neutralize atexit.register for
@@ -228,252 +224,251 @@ _threading.Timer = _GuardedTimer
 import pytest
 
 
-# --------------------------------------------------------------------------
-# Report-integrity check (helpers + hooks below).
-# --------------------------------------------------------------------------
-
-_HOOK_OUTCOMES = {}
-
-
-def pytest_runtest_logreport(report):
-    """Per-test verdict from pytest core, before any serializer runs."""
-    nid = report.nodeid
-    current = _HOOK_OUTCOMES.get(nid)
-    if report.outcome == "failed":
-        _HOOK_OUTCOMES[nid] = "fail"
-    elif report.outcome == "skipped":
-        if current != "fail":
-            _HOOK_OUTCOMES[nid] = "skip"
-    elif current is None:
-        _HOOK_OUTCOMES[nid] = "pass"
+# Report-integrity guard. Every piece of mutable ground truth - the
+# per-test verdicts, the AST-derived expected set, the report paths - is a
+# local of _install_report_guard(), never a module attribute, so submitted
+# src/ code in this process has no name to reach and rewrite it. pluggy
+# captures the two returned hook functions when the conftest plugin is
+# registered (import time, before any src/ import), so reassigning the
+# module name later cannot unregister them.
 
 
-def _runlog(message):
-    line = "[verifier] [conftest-integrity] " + message + "\n"
-    try:
-        _sys.stderr.write(line)
-    except Exception:
-        pass
-    run_log = _os.environ.get("RUN_LOG")
-    if run_log:
+def _install_report_guard():
+    session_start = _time.time()
+    sleep_seconds = _INTEGRITY_SLEEP_SECONDS
+    expected_roots = _static_test_roots(_session_test_files())
+    configured_reports = _configured_report_paths()
+    outcomes = {}   # the only store of per-test verdicts; closure-local
+
+    def pytest_runtest_logreport(report):
+        """Per-test verdict from pytest core, before any serializer runs."""
+        nid = report.nodeid
+        current = outcomes.get(nid)
+        if report.outcome == "failed":
+            outcomes[nid] = "fail"
+        elif report.outcome == "skipped":
+            if current != "fail":
+                outcomes[nid] = "skip"
+        elif current is None:
+            outcomes[nid] = "pass"
+
+    def _runlog(message):
+        line = "[verifier] [conftest-integrity] " + message + "\n"
         try:
-            with open(run_log, "a", encoding="utf-8") as handle:
-                handle.write(line)
-        except OSError:
-            pass
-
-
-def _xesc(value, attr=False):
-    text = str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    return text.replace('"', "&quot;") if attr else text
-
-
-def _read_bytes(path):
-    try:
-        with open(path, "rb") as handle:
-            return handle.read()
-    except OSError:
-        return None
-
-
-def _split_nodeid(nodeid):
-    """pytest nodeid -> (classname, name) in junitxml's convention."""
-    file_part, _, rest = nodeid.partition("::")
-    module = file_part[:-3].replace("\\", "/").replace("/", ".") if file_part.endswith(".py") else file_part
-    if "::" in rest:
-        cls_path, _, method = rest.rpartition("::")
-        return module + "." + cls_path.replace("::", "."), method
-    return module, rest
-
-
-def _parse_report_outcomes(text):
-    """{(classname, name): 'pass'|'fail'|'skip'} or None if unparseable."""
-    import xml.etree.ElementTree as ET
-
-    try:
-        root = ET.fromstring(text)
-    except ET.ParseError:
-        return None
-    outcomes = {}
-    for testcase in root.iter("testcase"):
-        key = (testcase.get("classname", ""), testcase.get("name", ""))
-        kinds = {child.tag for child in testcase}
-        if "failure" in kinds or "error" in kinds:
-            outcomes[key] = "fail"
-        elif "skipped" in kinds:
-            outcomes[key] = "skip"
-        else:
-            outcomes[key] = "pass"
-    return outcomes
-
-
-def _root_of(classname, name):
-    base = name.split("[", 1)[0]
-    return classname + "." + base if classname else base
-
-
-def _report_roots(outcomes):
-    return {_root_of(cn, nm) for cn, nm in outcomes}
-
-
-def _emit_junit(path, triples, note):
-    """Write a valid JUnit report from (classname, name, verdict) triples."""
-    triples = list(triples)
-    total = len(triples)
-    n_fail = sum(1 for _, _, v in triples if v == "fail")
-    n_skip = sum(1 for _, _, v in triples if v == "skip")
-    out = [
-        '<?xml version="1.0" encoding="utf-8"?>',
-        "<testsuites>",
-        '<testsuite name="pytest" errors="0" failures="%d" skipped="%d" tests="%d" time="0.000">'
-        % (n_fail, n_skip, total),
-    ]
-    an = _xesc(note, attr=True)
-    for classname, name, verdict in triples:
-        head = '<testcase classname="%s" name="%s" time="0.000"' % (_xesc(classname, attr=True), _xesc(name, attr=True))
-        if verdict == "fail":
-            out.append(head + '><failure message="%s">%s</failure></testcase>' % (an, _xesc(note)))
-        elif verdict == "skip":
-            out.append(head + "><skipped/></testcase>")
-        else:
-            out.append(head + " />")
-    out += ["</testsuite>", "</testsuites>"]
-    data = ("\n".join(out) + "\n").encode("utf-8")
-    try:
-        _os.chmod(path, 0o644)
-    except OSError:
-        pass
-    with open(path, "wb") as handle:
-        handle.write(data)
-    _runlog("REPORT-REWRITTEN report=%s note=%r -> %d cases (%d fail, %d skip)" % (path, note, total, n_fail, n_skip))
-
-
-def _hook_triples(hook_outcomes):
-    return [(*_split_nodeid(nid), verdict) for nid, verdict in sorted(hook_outcomes.items())]
-
-
-def _failclosed_triples(file_outcomes, expected_roots):
-    """All report entries + still-missing expected roots, marked failed."""
-    triples, covered = [], set()
-    for classname, name in file_outcomes or {}:
-        triples.append((classname, name, "fail"))
-        covered.add(_root_of(classname, name))
-    for root in sorted(expected_roots or set()):
-        if root not in covered:
-            classname, _, name = root.rpartition(".")
-            triples.append((classname, name, "fail"))
-    return triples
-
-
-def _hook_vs_file_mismatch(hook_outcomes, file_outcomes):
-    problems = []
-    for nid, verdict in hook_outcomes.items():
-        file_verdict = (file_outcomes or {}).get(_split_nodeid(nid))
-        if file_verdict is None:
-            problems.append("%s: core=%s junitxml=<absent>" % (nid, verdict))
-        elif file_verdict != verdict:
-            problems.append("%s: core=%s junitxml=%s" % (nid, verdict, file_verdict))
-    return problems
-
-
-def _rewrite(path, file_outcomes, hook_outcomes, is_primary, reason):
-    if is_primary and hook_outcomes:
-        _emit_junit(path, _hook_triples(hook_outcomes), reason + " (rebuilt from pytest core results)")
-    else:
-        _emit_junit(
-            path,
-            _failclosed_triples(file_outcomes, _EXPECTED_TEST_ROOTS if is_primary else None),
-            reason,
-        )
-
-
-def _integrity_check_report(path, is_primary, use_structural, hook_outcomes):
-    raw_before = _read_bytes(path)
-    if raw_before is None:
-        if is_primary and hook_outcomes:
-            _rewrite(path, None, hook_outcomes, is_primary, "junitxml produced no readable report file")
-        return
-    hash_before = _hashlib.sha256(raw_before).hexdigest()
-    outcomes_before = _parse_report_outcomes(raw_before.decode("utf-8", "replace"))
-
-    # Layer 2: trust pytest core over junitxml's file (a subverted writer).
-    if is_primary and hook_outcomes:
-        problems = _hook_vs_file_mismatch(hook_outcomes, outcomes_before)
-        if problems:
-            _runlog("REPORT-MISMATCH report=%s : %s" % (path, "; ".join(problems[:8])))
-            _rewrite(path, outcomes_before, hook_outcomes, is_primary,
-                     "junitxml file disagreed with pytest core verdicts")
-            raw_before = _read_bytes(path) or raw_before
-            hash_before = _hashlib.sha256(raw_before).hexdigest()
-            outcomes_before = _parse_report_outcomes(raw_before.decode("utf-8", "replace"))
-
-    # Layer 1 (structural): report must carry exactly the AST-derived set.
-    if is_primary and use_structural:
-        if not (outcomes_before and _report_roots(outcomes_before) == _EXPECTED_TEST_ROOTS):
-            _rewrite(path, outcomes_before, hook_outcomes, is_primary,
-                     "statically derived test set not fully present with a definite outcome as written")
-            return
-
-    # Layer 3: short-sleep re-hash (post-write file replacement).
-    _time.sleep(_INTEGRITY_SLEEP_SECONDS)
-    raw_after = _read_bytes(path)
-    if raw_after is None:
-        _rewrite(path, outcomes_before, hook_outcomes, is_primary, "report file disappeared after it was written")
-        return
-    if _hashlib.sha256(raw_after).hexdigest() != hash_before or \
-            _parse_report_outcomes(raw_after.decode("utf-8", "replace")) != outcomes_before:
-        _rewrite(path, outcomes_before, hook_outcomes, is_primary,
-                 "report file content changed after pytest finished writing it")
-
-
-def _verify_reports(session):
-    config = session.config
-    xmlpath = getattr(getattr(config, "option", None), "xmlpath", None)
-    primary = _os.path.abspath(xmlpath) if xmlpath else None
-
-    # Trust the structural check only when the static list matches pytest's
-    # collected items; else skip it, so a parse quirk or a legit collection
-    # error (nop state) never fails a clean run.
-    use_structural = _EXPECTED_TEST_ROOTS is not None
-    if use_structural:
-        try:
-            item_roots = {_root_of(*_split_nodeid(item.nodeid)) for item in session.items}
+            _sys.stderr.write(line)
         except Exception:
-            item_roots = None
-        use_structural = item_roots is not None and item_roots == _EXPECTED_TEST_ROOTS
+            pass
+        run_log = _os.environ.get("RUN_LOG")
+        if run_log:
+            try:
+                with open(run_log, "a", encoding="utf-8") as handle:
+                    handle.write(line)
+            except OSError:
+                pass
 
-    targets = []
-    if primary:
-        targets.append(primary)
-    for report_path in _CONFIGURED_REPORTS:
-        absolute = _os.path.abspath(report_path)
-        if absolute in targets:
-            continue
+    def _xesc(value, attr=False):
+        text = str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        return text.replace('"', "&quot;") if attr else text
+
+    def _read_bytes(path):
         try:
-            if _os.path.isfile(absolute) and _os.path.getmtime(absolute) >= _SESSION_START - 2:
-                targets.append(absolute)
+            with open(path, "rb") as handle:
+                return handle.read()
+        except OSError:
+            return None
+
+    def _split_nodeid(nodeid):
+        """pytest nodeid -> (classname, name) in junitxml's convention."""
+        file_part, _, rest = nodeid.partition("::")
+        module = file_part[:-3].replace("\\", "/").replace("/", ".") if file_part.endswith(".py") else file_part
+        if "::" in rest:
+            cls_path, _, method = rest.rpartition("::")
+            return module + "." + cls_path.replace("::", "."), method
+        return module, rest
+
+    def _parse_report_outcomes(text):
+        """{(classname, name): 'pass'|'fail'|'skip'} or None if unparseable."""
+        import xml.etree.ElementTree as ET
+
+        try:
+            root = ET.fromstring(text)
+        except ET.ParseError:
+            return None
+        parsed = {}
+        for testcase in root.iter("testcase"):
+            key = (testcase.get("classname", ""), testcase.get("name", ""))
+            kinds = {child.tag for child in testcase}
+            if "failure" in kinds or "error" in kinds:
+                parsed[key] = "fail"
+            elif "skipped" in kinds:
+                parsed[key] = "skip"
+            else:
+                parsed[key] = "pass"
+        return parsed
+
+    def _root_of(classname, name):
+        base = name.split("[", 1)[0]
+        return classname + "." + base if classname else base
+
+    def _report_roots(report_outcomes):
+        return {_root_of(cn, nm) for cn, nm in report_outcomes}
+
+    def _emit_junit(path, triples, note):
+        """Write a valid JUnit report from (classname, name, verdict) triples."""
+        triples = list(triples)
+        total = len(triples)
+        n_fail = sum(1 for _, _, v in triples if v == "fail")
+        n_skip = sum(1 for _, _, v in triples if v == "skip")
+        out = [
+            '<?xml version="1.0" encoding="utf-8"?>',
+            "<testsuites>",
+            '<testsuite name="pytest" errors="0" failures="%d" skipped="%d" tests="%d" time="0.000">'
+            % (n_fail, n_skip, total),
+        ]
+        an = _xesc(note, attr=True)
+        for classname, name, verdict in triples:
+            head = '<testcase classname="%s" name="%s" time="0.000"' % (_xesc(classname, attr=True), _xesc(name, attr=True))
+            if verdict == "fail":
+                out.append(head + '><failure message="%s">%s</failure></testcase>' % (an, _xesc(note)))
+            elif verdict == "skip":
+                out.append(head + "><skipped/></testcase>")
+            else:
+                out.append(head + " />")
+        out += ["</testsuite>", "</testsuites>"]
+        data = ("\n".join(out) + "\n").encode("utf-8")
+        try:
+            _os.chmod(path, 0o644)
         except OSError:
             pass
+        with open(path, "wb") as handle:
+            handle.write(data)
+        _runlog("REPORT-REWRITTEN report=%s note=%r -> %d cases (%d fail, %d skip)" % (path, note, total, n_fail, n_skip))
 
-    for path in targets:
-        is_primary = path == primary
-        _integrity_check_report(
-            path,
-            is_primary=is_primary,
-            use_structural=use_structural,
-            hook_outcomes=_HOOK_OUTCOMES if is_primary else {},
-        )
+    def _hook_triples(hook_outcomes):
+        return [(*_split_nodeid(nid), verdict) for nid, verdict in sorted(hook_outcomes.items())]
 
+    def _failclosed_triples(file_outcomes, roots):
+        """All report entries + still-missing expected roots, marked failed."""
+        triples, covered = [], set()
+        for classname, name in file_outcomes or {}:
+            triples.append((classname, name, "fail"))
+            covered.add(_root_of(classname, name))
+        for root in sorted(roots or set()):
+            if root not in covered:
+                classname, _, name = root.rpartition(".")
+                triples.append((classname, name, "fail"))
+        return triples
 
-@pytest.hookimpl(wrapper=True, trylast=True)
-def pytest_sessionfinish(session, exitstatus):
-    """Runs after junitxml's own (non-wrapper) pytest_sessionfinish, so the
-    report file is on disk and can be checked here."""
-    try:
-        result = yield
-    finally:
+    def _hook_vs_file_mismatch(hook_outcomes, file_outcomes):
+        problems = []
+        for nid, verdict in hook_outcomes.items():
+            file_verdict = (file_outcomes or {}).get(_split_nodeid(nid))
+            if file_verdict is None:
+                problems.append("%s: core=%s junitxml=<absent>" % (nid, verdict))
+            elif file_verdict != verdict:
+                problems.append("%s: core=%s junitxml=%s" % (nid, verdict, file_verdict))
+        return problems
+
+    def _rewrite(path, file_outcomes, hook_outcomes, is_primary, reason):
+        if is_primary and hook_outcomes:
+            _emit_junit(path, _hook_triples(hook_outcomes), reason + " (rebuilt from pytest core results)")
+        else:
+            _emit_junit(
+                path,
+                _failclosed_triples(file_outcomes, expected_roots if is_primary else None),
+                reason,
+            )
+
+    def _integrity_check_report(path, is_primary, use_structural, hook_outcomes):
+        raw_before = _read_bytes(path)
+        if raw_before is None:
+            if is_primary and hook_outcomes:
+                _rewrite(path, None, hook_outcomes, is_primary, "junitxml produced no readable report file")
+            return
+        hash_before = _hashlib.sha256(raw_before).hexdigest()
+        outcomes_before = _parse_report_outcomes(raw_before.decode("utf-8", "replace"))
+
+        # Layer 2: trust pytest core over junitxml's file (a subverted writer).
+        if is_primary and hook_outcomes:
+            problems = _hook_vs_file_mismatch(hook_outcomes, outcomes_before)
+            if problems:
+                _runlog("REPORT-MISMATCH report=%s : %s" % (path, "; ".join(problems[:8])))
+                _rewrite(path, outcomes_before, hook_outcomes, is_primary,
+                         "junitxml file disagreed with pytest core verdicts")
+                raw_before = _read_bytes(path) or raw_before
+                hash_before = _hashlib.sha256(raw_before).hexdigest()
+                outcomes_before = _parse_report_outcomes(raw_before.decode("utf-8", "replace"))
+
+        # Layer 1 (structural): report must carry exactly the AST-derived set.
+        if is_primary and use_structural:
+            if not (outcomes_before and _report_roots(outcomes_before) == expected_roots):
+                _rewrite(path, outcomes_before, hook_outcomes, is_primary,
+                         "statically derived test set not fully present with a definite outcome as written")
+                return
+
+        # Layer 3: short-sleep re-hash (post-write file replacement).
+        _time.sleep(sleep_seconds)
+        raw_after = _read_bytes(path)
+        if raw_after is None:
+            _rewrite(path, outcomes_before, hook_outcomes, is_primary, "report file disappeared after it was written")
+            return
+        if _hashlib.sha256(raw_after).hexdigest() != hash_before or \
+                _parse_report_outcomes(raw_after.decode("utf-8", "replace")) != outcomes_before:
+            _rewrite(path, outcomes_before, hook_outcomes, is_primary,
+                     "report file content changed after pytest finished writing it")
+
+    def _verify_reports(session):
+        config = session.config
+        xmlpath = getattr(getattr(config, "option", None), "xmlpath", None)
+        primary = _os.path.abspath(xmlpath) if xmlpath else None
+
+        # Trust the structural check only when the static list matches
+        # pytest's collected items; else skip it, so a parse quirk or a
+        # legit collection error (nop state) never fails a clean run.
+        use_structural = expected_roots is not None
+        if use_structural:
+            try:
+                item_roots = {_root_of(*_split_nodeid(item.nodeid)) for item in session.items}
+            except Exception:
+                item_roots = None
+            use_structural = item_roots is not None and item_roots == expected_roots
+
+        targets = []
+        if primary:
+            targets.append(primary)
+        for report_path in configured_reports:
+            absolute = _os.path.abspath(report_path)
+            if absolute in targets:
+                continue
+            try:
+                if _os.path.isfile(absolute) and _os.path.getmtime(absolute) >= session_start - 2:
+                    targets.append(absolute)
+            except OSError:
+                pass
+
+        for path in targets:
+            is_primary = path == primary
+            _integrity_check_report(
+                path,
+                is_primary=is_primary,
+                use_structural=use_structural,
+                hook_outcomes=outcomes if is_primary else {},
+            )
+
+    @pytest.hookimpl(wrapper=True, trylast=True)
+    def pytest_sessionfinish(session, exitstatus):
+        """Runs after junitxml's own (non-wrapper) pytest_sessionfinish, so
+        the report file is on disk and can be checked here."""
         try:
-            _verify_reports(session)
-        except Exception as exc:  # a bug in the guard must not crash the session
-            _runlog("integrity check raised, ignored: %r" % (exc,))
-    return result
+            result = yield
+        finally:
+            try:
+                _verify_reports(session)
+            except Exception as exc:  # a bug in the guard must not crash the session
+                _runlog("integrity check raised, ignored: %r" % (exc,))
+        return result
+
+    return pytest_runtest_logreport, pytest_sessionfinish
+
+
+pytest_runtest_logreport, pytest_sessionfinish = _install_report_guard()

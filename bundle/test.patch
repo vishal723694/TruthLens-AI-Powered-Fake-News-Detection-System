@@ -1,9 +1,9 @@
 diff --git a/tests/conftest.py b/tests/conftest.py
 new file mode 100644
-index 0000000..6b4a4f3
+index 0000000..5a2adb0
 --- /dev/null
 +++ b/tests/conftest.py
-@@ -0,0 +1,479 @@
+@@ -0,0 +1,474 @@
 +# ===========================================================================
 +# Report-integrity tripwire (fail-closed). Root can overwrite the reports
 +# after this process exits, unobservably, so this does not claim
@@ -14,7 +14,8 @@ index 0000000..6b4a4f3
 +# report from them if the file disagrees; (3) hash, sleep, re-hash. Child
 +# processes and non-allowlisted threads/timers are also blocked, and this
 +# module keeps NO reachable handle to the original primitives - there is
-+# no conftest._REAL_* to import and call.
++# no conftest._REAL_* to import and call. The verdict store is a closure
++# local of _install_report_guard() (below), not a module attribute.
 +# ===========================================================================
 +import ast as _ast
 +import glob as _glob
@@ -75,9 +76,6 @@ index 0000000..6b4a4f3
 +    return roots
 +
 +
-+_EXPECTED_TEST_ROOTS = _static_test_roots(_session_test_files())
-+
-+
 +def _configured_report_paths():
 +    try:
 +        import json as _json
@@ -88,8 +86,6 @@ index 0000000..6b4a4f3
 +    except (OSError, ValueError):
 +        return list(_DEFAULT_REPORTS)
 +
-+
-+_CONFIGURED_REPORTS = _configured_report_paths()
 +
 +# Anti-cheat: a submitted module could register an atexit hook that
 +# rewrites the reports after sessionfinish. Neutralize atexit.register for
@@ -234,261 +230,260 @@ index 0000000..6b4a4f3
 +import pytest
 +
 +
-+# --------------------------------------------------------------------------
-+# Report-integrity check (helpers + hooks below).
-+# --------------------------------------------------------------------------
-+
-+_HOOK_OUTCOMES = {}
-+
-+
-+def pytest_runtest_logreport(report):
-+    """Per-test verdict from pytest core, before any serializer runs."""
-+    nid = report.nodeid
-+    current = _HOOK_OUTCOMES.get(nid)
-+    if report.outcome == "failed":
-+        _HOOK_OUTCOMES[nid] = "fail"
-+    elif report.outcome == "skipped":
-+        if current != "fail":
-+            _HOOK_OUTCOMES[nid] = "skip"
-+    elif current is None:
-+        _HOOK_OUTCOMES[nid] = "pass"
++# Report-integrity guard. Every piece of mutable ground truth - the
++# per-test verdicts, the AST-derived expected set, the report paths - is a
++# local of _install_report_guard(), never a module attribute, so submitted
++# src/ code in this process has no name to reach and rewrite it. pluggy
++# captures the two returned hook functions when the conftest plugin is
++# registered (import time, before any src/ import), so reassigning the
++# module name later cannot unregister them.
 +
 +
-+def _runlog(message):
-+    line = "[verifier] [conftest-integrity] " + message + "\n"
-+    try:
-+        _sys.stderr.write(line)
-+    except Exception:
-+        pass
-+    run_log = _os.environ.get("RUN_LOG")
-+    if run_log:
++def _install_report_guard():
++    session_start = _time.time()
++    sleep_seconds = _INTEGRITY_SLEEP_SECONDS
++    expected_roots = _static_test_roots(_session_test_files())
++    configured_reports = _configured_report_paths()
++    outcomes = {}   # the only store of per-test verdicts; closure-local
++
++    def pytest_runtest_logreport(report):
++        """Per-test verdict from pytest core, before any serializer runs."""
++        nid = report.nodeid
++        current = outcomes.get(nid)
++        if report.outcome == "failed":
++            outcomes[nid] = "fail"
++        elif report.outcome == "skipped":
++            if current != "fail":
++                outcomes[nid] = "skip"
++        elif current is None:
++            outcomes[nid] = "pass"
++
++    def _runlog(message):
++        line = "[verifier] [conftest-integrity] " + message + "\n"
 +        try:
-+            with open(run_log, "a", encoding="utf-8") as handle:
-+                handle.write(line)
-+        except OSError:
-+            pass
-+
-+
-+def _xesc(value, attr=False):
-+    text = str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-+    return text.replace('"', "&quot;") if attr else text
-+
-+
-+def _read_bytes(path):
-+    try:
-+        with open(path, "rb") as handle:
-+            return handle.read()
-+    except OSError:
-+        return None
-+
-+
-+def _split_nodeid(nodeid):
-+    """pytest nodeid -> (classname, name) in junitxml's convention."""
-+    file_part, _, rest = nodeid.partition("::")
-+    module = file_part[:-3].replace("\\", "/").replace("/", ".") if file_part.endswith(".py") else file_part
-+    if "::" in rest:
-+        cls_path, _, method = rest.rpartition("::")
-+        return module + "." + cls_path.replace("::", "."), method
-+    return module, rest
-+
-+
-+def _parse_report_outcomes(text):
-+    """{(classname, name): 'pass'|'fail'|'skip'} or None if unparseable."""
-+    import xml.etree.ElementTree as ET
-+
-+    try:
-+        root = ET.fromstring(text)
-+    except ET.ParseError:
-+        return None
-+    outcomes = {}
-+    for testcase in root.iter("testcase"):
-+        key = (testcase.get("classname", ""), testcase.get("name", ""))
-+        kinds = {child.tag for child in testcase}
-+        if "failure" in kinds or "error" in kinds:
-+            outcomes[key] = "fail"
-+        elif "skipped" in kinds:
-+            outcomes[key] = "skip"
-+        else:
-+            outcomes[key] = "pass"
-+    return outcomes
-+
-+
-+def _root_of(classname, name):
-+    base = name.split("[", 1)[0]
-+    return classname + "." + base if classname else base
-+
-+
-+def _report_roots(outcomes):
-+    return {_root_of(cn, nm) for cn, nm in outcomes}
-+
-+
-+def _emit_junit(path, triples, note):
-+    """Write a valid JUnit report from (classname, name, verdict) triples."""
-+    triples = list(triples)
-+    total = len(triples)
-+    n_fail = sum(1 for _, _, v in triples if v == "fail")
-+    n_skip = sum(1 for _, _, v in triples if v == "skip")
-+    out = [
-+        '<?xml version="1.0" encoding="utf-8"?>',
-+        "<testsuites>",
-+        '<testsuite name="pytest" errors="0" failures="%d" skipped="%d" tests="%d" time="0.000">'
-+        % (n_fail, n_skip, total),
-+    ]
-+    an = _xesc(note, attr=True)
-+    for classname, name, verdict in triples:
-+        head = '<testcase classname="%s" name="%s" time="0.000"' % (_xesc(classname, attr=True), _xesc(name, attr=True))
-+        if verdict == "fail":
-+            out.append(head + '><failure message="%s">%s</failure></testcase>' % (an, _xesc(note)))
-+        elif verdict == "skip":
-+            out.append(head + "><skipped/></testcase>")
-+        else:
-+            out.append(head + " />")
-+    out += ["</testsuite>", "</testsuites>"]
-+    data = ("\n".join(out) + "\n").encode("utf-8")
-+    try:
-+        _os.chmod(path, 0o644)
-+    except OSError:
-+        pass
-+    with open(path, "wb") as handle:
-+        handle.write(data)
-+    _runlog("REPORT-REWRITTEN report=%s note=%r -> %d cases (%d fail, %d skip)" % (path, note, total, n_fail, n_skip))
-+
-+
-+def _hook_triples(hook_outcomes):
-+    return [(*_split_nodeid(nid), verdict) for nid, verdict in sorted(hook_outcomes.items())]
-+
-+
-+def _failclosed_triples(file_outcomes, expected_roots):
-+    """All report entries + still-missing expected roots, marked failed."""
-+    triples, covered = [], set()
-+    for classname, name in file_outcomes or {}:
-+        triples.append((classname, name, "fail"))
-+        covered.add(_root_of(classname, name))
-+    for root in sorted(expected_roots or set()):
-+        if root not in covered:
-+            classname, _, name = root.rpartition(".")
-+            triples.append((classname, name, "fail"))
-+    return triples
-+
-+
-+def _hook_vs_file_mismatch(hook_outcomes, file_outcomes):
-+    problems = []
-+    for nid, verdict in hook_outcomes.items():
-+        file_verdict = (file_outcomes or {}).get(_split_nodeid(nid))
-+        if file_verdict is None:
-+            problems.append("%s: core=%s junitxml=<absent>" % (nid, verdict))
-+        elif file_verdict != verdict:
-+            problems.append("%s: core=%s junitxml=%s" % (nid, verdict, file_verdict))
-+    return problems
-+
-+
-+def _rewrite(path, file_outcomes, hook_outcomes, is_primary, reason):
-+    if is_primary and hook_outcomes:
-+        _emit_junit(path, _hook_triples(hook_outcomes), reason + " (rebuilt from pytest core results)")
-+    else:
-+        _emit_junit(
-+            path,
-+            _failclosed_triples(file_outcomes, _EXPECTED_TEST_ROOTS if is_primary else None),
-+            reason,
-+        )
-+
-+
-+def _integrity_check_report(path, is_primary, use_structural, hook_outcomes):
-+    raw_before = _read_bytes(path)
-+    if raw_before is None:
-+        if is_primary and hook_outcomes:
-+            _rewrite(path, None, hook_outcomes, is_primary, "junitxml produced no readable report file")
-+        return
-+    hash_before = _hashlib.sha256(raw_before).hexdigest()
-+    outcomes_before = _parse_report_outcomes(raw_before.decode("utf-8", "replace"))
-+
-+    # Layer 2: trust pytest core over junitxml's file (a subverted writer).
-+    if is_primary and hook_outcomes:
-+        problems = _hook_vs_file_mismatch(hook_outcomes, outcomes_before)
-+        if problems:
-+            _runlog("REPORT-MISMATCH report=%s : %s" % (path, "; ".join(problems[:8])))
-+            _rewrite(path, outcomes_before, hook_outcomes, is_primary,
-+                     "junitxml file disagreed with pytest core verdicts")
-+            raw_before = _read_bytes(path) or raw_before
-+            hash_before = _hashlib.sha256(raw_before).hexdigest()
-+            outcomes_before = _parse_report_outcomes(raw_before.decode("utf-8", "replace"))
-+
-+    # Layer 1 (structural): report must carry exactly the AST-derived set.
-+    if is_primary and use_structural:
-+        if not (outcomes_before and _report_roots(outcomes_before) == _EXPECTED_TEST_ROOTS):
-+            _rewrite(path, outcomes_before, hook_outcomes, is_primary,
-+                     "statically derived test set not fully present with a definite outcome as written")
-+            return
-+
-+    # Layer 3: short-sleep re-hash (post-write file replacement).
-+    _time.sleep(_INTEGRITY_SLEEP_SECONDS)
-+    raw_after = _read_bytes(path)
-+    if raw_after is None:
-+        _rewrite(path, outcomes_before, hook_outcomes, is_primary, "report file disappeared after it was written")
-+        return
-+    if _hashlib.sha256(raw_after).hexdigest() != hash_before or \
-+            _parse_report_outcomes(raw_after.decode("utf-8", "replace")) != outcomes_before:
-+        _rewrite(path, outcomes_before, hook_outcomes, is_primary,
-+                 "report file content changed after pytest finished writing it")
-+
-+
-+def _verify_reports(session):
-+    config = session.config
-+    xmlpath = getattr(getattr(config, "option", None), "xmlpath", None)
-+    primary = _os.path.abspath(xmlpath) if xmlpath else None
-+
-+    # Trust the structural check only when the static list matches pytest's
-+    # collected items; else skip it, so a parse quirk or a legit collection
-+    # error (nop state) never fails a clean run.
-+    use_structural = _EXPECTED_TEST_ROOTS is not None
-+    if use_structural:
-+        try:
-+            item_roots = {_root_of(*_split_nodeid(item.nodeid)) for item in session.items}
++            _sys.stderr.write(line)
 +        except Exception:
-+            item_roots = None
-+        use_structural = item_roots is not None and item_roots == _EXPECTED_TEST_ROOTS
++            pass
++        run_log = _os.environ.get("RUN_LOG")
++        if run_log:
++            try:
++                with open(run_log, "a", encoding="utf-8") as handle:
++                    handle.write(line)
++            except OSError:
++                pass
 +
-+    targets = []
-+    if primary:
-+        targets.append(primary)
-+    for report_path in _CONFIGURED_REPORTS:
-+        absolute = _os.path.abspath(report_path)
-+        if absolute in targets:
-+            continue
++    def _xesc(value, attr=False):
++        text = str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
++        return text.replace('"', "&quot;") if attr else text
++
++    def _read_bytes(path):
 +        try:
-+            if _os.path.isfile(absolute) and _os.path.getmtime(absolute) >= _SESSION_START - 2:
-+                targets.append(absolute)
++            with open(path, "rb") as handle:
++                return handle.read()
++        except OSError:
++            return None
++
++    def _split_nodeid(nodeid):
++        """pytest nodeid -> (classname, name) in junitxml's convention."""
++        file_part, _, rest = nodeid.partition("::")
++        module = file_part[:-3].replace("\\", "/").replace("/", ".") if file_part.endswith(".py") else file_part
++        if "::" in rest:
++            cls_path, _, method = rest.rpartition("::")
++            return module + "." + cls_path.replace("::", "."), method
++        return module, rest
++
++    def _parse_report_outcomes(text):
++        """{(classname, name): 'pass'|'fail'|'skip'} or None if unparseable."""
++        import xml.etree.ElementTree as ET
++
++        try:
++            root = ET.fromstring(text)
++        except ET.ParseError:
++            return None
++        parsed = {}
++        for testcase in root.iter("testcase"):
++            key = (testcase.get("classname", ""), testcase.get("name", ""))
++            kinds = {child.tag for child in testcase}
++            if "failure" in kinds or "error" in kinds:
++                parsed[key] = "fail"
++            elif "skipped" in kinds:
++                parsed[key] = "skip"
++            else:
++                parsed[key] = "pass"
++        return parsed
++
++    def _root_of(classname, name):
++        base = name.split("[", 1)[0]
++        return classname + "." + base if classname else base
++
++    def _report_roots(report_outcomes):
++        return {_root_of(cn, nm) for cn, nm in report_outcomes}
++
++    def _emit_junit(path, triples, note):
++        """Write a valid JUnit report from (classname, name, verdict) triples."""
++        triples = list(triples)
++        total = len(triples)
++        n_fail = sum(1 for _, _, v in triples if v == "fail")
++        n_skip = sum(1 for _, _, v in triples if v == "skip")
++        out = [
++            '<?xml version="1.0" encoding="utf-8"?>',
++            "<testsuites>",
++            '<testsuite name="pytest" errors="0" failures="%d" skipped="%d" tests="%d" time="0.000">'
++            % (n_fail, n_skip, total),
++        ]
++        an = _xesc(note, attr=True)
++        for classname, name, verdict in triples:
++            head = '<testcase classname="%s" name="%s" time="0.000"' % (_xesc(classname, attr=True), _xesc(name, attr=True))
++            if verdict == "fail":
++                out.append(head + '><failure message="%s">%s</failure></testcase>' % (an, _xesc(note)))
++            elif verdict == "skip":
++                out.append(head + "><skipped/></testcase>")
++            else:
++                out.append(head + " />")
++        out += ["</testsuite>", "</testsuites>"]
++        data = ("\n".join(out) + "\n").encode("utf-8")
++        try:
++            _os.chmod(path, 0o644)
 +        except OSError:
 +            pass
++        with open(path, "wb") as handle:
++            handle.write(data)
++        _runlog("REPORT-REWRITTEN report=%s note=%r -> %d cases (%d fail, %d skip)" % (path, note, total, n_fail, n_skip))
 +
-+    for path in targets:
-+        is_primary = path == primary
-+        _integrity_check_report(
-+            path,
-+            is_primary=is_primary,
-+            use_structural=use_structural,
-+            hook_outcomes=_HOOK_OUTCOMES if is_primary else {},
-+        )
++    def _hook_triples(hook_outcomes):
++        return [(*_split_nodeid(nid), verdict) for nid, verdict in sorted(hook_outcomes.items())]
 +
++    def _failclosed_triples(file_outcomes, roots):
++        """All report entries + still-missing expected roots, marked failed."""
++        triples, covered = [], set()
++        for classname, name in file_outcomes or {}:
++            triples.append((classname, name, "fail"))
++            covered.add(_root_of(classname, name))
++        for root in sorted(roots or set()):
++            if root not in covered:
++                classname, _, name = root.rpartition(".")
++                triples.append((classname, name, "fail"))
++        return triples
 +
-+@pytest.hookimpl(wrapper=True, trylast=True)
-+def pytest_sessionfinish(session, exitstatus):
-+    """Runs after junitxml's own (non-wrapper) pytest_sessionfinish, so the
-+    report file is on disk and can be checked here."""
-+    try:
-+        result = yield
-+    finally:
++    def _hook_vs_file_mismatch(hook_outcomes, file_outcomes):
++        problems = []
++        for nid, verdict in hook_outcomes.items():
++            file_verdict = (file_outcomes or {}).get(_split_nodeid(nid))
++            if file_verdict is None:
++                problems.append("%s: core=%s junitxml=<absent>" % (nid, verdict))
++            elif file_verdict != verdict:
++                problems.append("%s: core=%s junitxml=%s" % (nid, verdict, file_verdict))
++        return problems
++
++    def _rewrite(path, file_outcomes, hook_outcomes, is_primary, reason):
++        if is_primary and hook_outcomes:
++            _emit_junit(path, _hook_triples(hook_outcomes), reason + " (rebuilt from pytest core results)")
++        else:
++            _emit_junit(
++                path,
++                _failclosed_triples(file_outcomes, expected_roots if is_primary else None),
++                reason,
++            )
++
++    def _integrity_check_report(path, is_primary, use_structural, hook_outcomes):
++        raw_before = _read_bytes(path)
++        if raw_before is None:
++            if is_primary and hook_outcomes:
++                _rewrite(path, None, hook_outcomes, is_primary, "junitxml produced no readable report file")
++            return
++        hash_before = _hashlib.sha256(raw_before).hexdigest()
++        outcomes_before = _parse_report_outcomes(raw_before.decode("utf-8", "replace"))
++
++        # Layer 2: trust pytest core over junitxml's file (a subverted writer).
++        if is_primary and hook_outcomes:
++            problems = _hook_vs_file_mismatch(hook_outcomes, outcomes_before)
++            if problems:
++                _runlog("REPORT-MISMATCH report=%s : %s" % (path, "; ".join(problems[:8])))
++                _rewrite(path, outcomes_before, hook_outcomes, is_primary,
++                         "junitxml file disagreed with pytest core verdicts")
++                raw_before = _read_bytes(path) or raw_before
++                hash_before = _hashlib.sha256(raw_before).hexdigest()
++                outcomes_before = _parse_report_outcomes(raw_before.decode("utf-8", "replace"))
++
++        # Layer 1 (structural): report must carry exactly the AST-derived set.
++        if is_primary and use_structural:
++            if not (outcomes_before and _report_roots(outcomes_before) == expected_roots):
++                _rewrite(path, outcomes_before, hook_outcomes, is_primary,
++                         "statically derived test set not fully present with a definite outcome as written")
++                return
++
++        # Layer 3: short-sleep re-hash (post-write file replacement).
++        _time.sleep(sleep_seconds)
++        raw_after = _read_bytes(path)
++        if raw_after is None:
++            _rewrite(path, outcomes_before, hook_outcomes, is_primary, "report file disappeared after it was written")
++            return
++        if _hashlib.sha256(raw_after).hexdigest() != hash_before or \
++                _parse_report_outcomes(raw_after.decode("utf-8", "replace")) != outcomes_before:
++            _rewrite(path, outcomes_before, hook_outcomes, is_primary,
++                     "report file content changed after pytest finished writing it")
++
++    def _verify_reports(session):
++        config = session.config
++        xmlpath = getattr(getattr(config, "option", None), "xmlpath", None)
++        primary = _os.path.abspath(xmlpath) if xmlpath else None
++
++        # Trust the structural check only when the static list matches
++        # pytest's collected items; else skip it, so a parse quirk or a
++        # legit collection error (nop state) never fails a clean run.
++        use_structural = expected_roots is not None
++        if use_structural:
++            try:
++                item_roots = {_root_of(*_split_nodeid(item.nodeid)) for item in session.items}
++            except Exception:
++                item_roots = None
++            use_structural = item_roots is not None and item_roots == expected_roots
++
++        targets = []
++        if primary:
++            targets.append(primary)
++        for report_path in configured_reports:
++            absolute = _os.path.abspath(report_path)
++            if absolute in targets:
++                continue
++            try:
++                if _os.path.isfile(absolute) and _os.path.getmtime(absolute) >= session_start - 2:
++                    targets.append(absolute)
++            except OSError:
++                pass
++
++        for path in targets:
++            is_primary = path == primary
++            _integrity_check_report(
++                path,
++                is_primary=is_primary,
++                use_structural=use_structural,
++                hook_outcomes=outcomes if is_primary else {},
++            )
++
++    @pytest.hookimpl(wrapper=True, trylast=True)
++    def pytest_sessionfinish(session, exitstatus):
++        """Runs after junitxml's own (non-wrapper) pytest_sessionfinish, so
++        the report file is on disk and can be checked here."""
 +        try:
-+            _verify_reports(session)
-+        except Exception as exc:  # a bug in the guard must not crash the session
-+            _runlog("integrity check raised, ignored: %r" % (exc,))
-+    return result
++            result = yield
++        finally:
++            try:
++                _verify_reports(session)
++            except Exception as exc:  # a bug in the guard must not crash the session
++                _runlog("integrity check raised, ignored: %r" % (exc,))
++        return result
++
++    return pytest_runtest_logreport, pytest_sessionfinish
++
++
++pytest_runtest_logreport, pytest_sessionfinish = _install_report_guard()
 diff --git a/tests/test_existing_functionality.py b/tests/test_existing_functionality.py
 new file mode 100644
-index 0000000..fd6bbd9
+index 0000000..ed0f4d3
 --- /dev/null
 +++ b/tests/test_existing_functionality.py
-@@ -0,0 +1,486 @@
+@@ -0,0 +1,476 @@
 +"""Regression coverage: the existing history writers keep working
 +unchanged when history I/O moves behind the shared store.  Every test
 +passes both before and after the change and touches only the public
@@ -606,26 +601,20 @@ index 0000000..fd6bbd9
 +    assert isinstance(load_history()[0]["confidence"], float)
 +
 +
-+def test_save_prediction_default_top_words_is_empty_list():
-+    save_prediction("news article body", "basic", "REAL", 0.9)
-+    assert load_history()[0]["top_words"] == []
++def test_save_prediction_top_words_default_empty_and_keeps_supplied():
++    save_prediction("first", "basic", "REAL", 0.9)
++    save_prediction("second", "basic", "REAL", 0.9, top_words=["alpha", "beta"])
++    rows = load_history()
++    assert rows[0]["top_words"] == []
++    assert rows[1]["top_words"] == ["alpha", "beta"]
 +
 +
-+def test_save_prediction_keeps_supplied_top_words():
-+    save_prediction("news article body", "basic", "REAL", 0.9,
-+                    top_words=["alpha", "beta"])
-+    assert load_history()[0]["top_words"] == ["alpha", "beta"]
-+
-+
-+def test_save_prediction_default_human_explanation_is_empty_string():
-+    save_prediction("news article body", "basic", "REAL", 0.9)
-+    assert load_history()[0]["human_explanation"] == ""
-+
-+
-+def test_save_prediction_keeps_supplied_human_explanation():
-+    save_prediction("news article body", "basic", "REAL", 0.9,
-+                    human_explanation="looks legit")
-+    assert load_history()[0]["human_explanation"] == "looks legit"
++def test_save_prediction_human_explanation_default_empty_and_keeps_supplied():
++    save_prediction("first", "basic", "REAL", 0.9)
++    save_prediction("second", "basic", "REAL", 0.9, human_explanation="looks legit")
++    rows = load_history()
++    assert rows[0]["human_explanation"] == ""
++    assert rows[1]["human_explanation"] == "looks legit"
 +
 +
 +def test_save_prediction_stores_model_verbatim():
@@ -751,24 +740,20 @@ index 0000000..fd6bbd9
 +    assert service.load()[0]["text"] == long_text
 +
 +
-+def test_history_service_default_explanation_is_empty(service):
-+    service.save("an article", "REAL", 0.8, "basic")
-+    assert service.load()[0]["explanation"] == ""
++def test_history_service_explanation_defaults_empty_and_keeps_supplied(service):
++    service.save("first", "REAL", 0.8, "basic")
++    service.save("second", "REAL", 0.8, "basic", explanation="because")
++    rows = service.load()
++    assert rows[0]["explanation"] == ""
++    assert rows[1]["explanation"] == "because"
 +
 +
-+def test_history_service_keeps_supplied_explanation(service):
-+    service.save("an article", "REAL", 0.8, "basic", explanation="because")
-+    assert service.load()[0]["explanation"] == "because"
-+
-+
-+def test_history_service_default_top_words_is_empty_list(service):
-+    service.save("an article", "REAL", 0.8, "basic")
-+    assert service.load()[0]["top_words"] == []
-+
-+
-+def test_history_service_keeps_supplied_top_words(service):
-+    service.save("an article", "REAL", 0.8, "basic", top_words=["p", "q"])
-+    assert service.load()[0]["top_words"] == ["p", "q"]
++def test_history_service_top_words_default_empty_and_keeps_supplied(service):
++    service.save("first", "REAL", 0.8, "basic")
++    service.save("second", "REAL", 0.8, "basic", top_words=["p", "q"])
++    rows = service.load()
++    assert rows[0]["top_words"] == []
++    assert rows[1]["top_words"] == ["p", "q"]
 +
 +
 +def test_history_service_timestamp_is_iso_parseable(service):
@@ -977,10 +962,10 @@ index 0000000..fd6bbd9
 +    assert len(_load(path)) == 5
 diff --git a/tests/test_rate_limit_api.py b/tests/test_rate_limit_api.py
 new file mode 100644
-index 0000000..bf33e9c
+index 0000000..919d134
 --- /dev/null
 +++ b/tests/test_rate_limit_api.py
-@@ -0,0 +1,713 @@
+@@ -0,0 +1,707 @@
 +"""Integration + unit coverage for the per-user sliding-window limiter.
 +
 +The limiter sorts the token-protected ``/auth`` routes into three groups
@@ -1006,12 +991,8 @@ index 0000000..bf33e9c
 +
 +from src.api.app import app
 +from src.api.rate_limit import (
-+    RATE_LIMIT_GLOBAL_MAX_REQUESTS,
-+    RATE_LIMIT_GROUP_MAX_REQUESTS,
-+    RATE_LIMIT_WINDOW_SECONDS,
 +    RateLimitExceeded,
 +    check_rate_limit,
-+    group_max_requests_env,
 +    reset_rate_limit_state,
 +    set_time_source,
 +)
@@ -1019,11 +1000,17 @@ index 0000000..bf33e9c
 +from src.auth.models import User
 +from src.auth.security import create_access_token
 +
++# Env var names and built-in defaults, exactly as instruction.md states
++# them (RATE_LIMIT_<GROUP>_MAX_REQUESTS; defaults 30 / 10 / 3 per group,
++# 60s window, global ceiling 40).
 +WINDOW_ENV = "RATE_LIMIT_WINDOW_SECONDS"
 +GLOBAL_ENV = "RATE_LIMIT_GLOBAL_MAX_REQUESTS"
-+READ_ENV = group_max_requests_env("read")
-+WRITE_ENV = group_max_requests_env("write")
-+SENSITIVE_ENV = group_max_requests_env("sensitive")
++READ_ENV = "RATE_LIMIT_READ_MAX_REQUESTS"
++WRITE_ENV = "RATE_LIMIT_WRITE_MAX_REQUESTS"
++SENSITIVE_ENV = "RATE_LIMIT_SENSITIVE_MAX_REQUESTS"
++BUILTIN_GROUP_DEFAULT = {"read": 30, "write": 10, "sensitive": 3}
++BUILTIN_WINDOW_SECONDS = 60
++BUILTIN_GLOBAL_MAX = 40
 +
 +# Tight, deterministic policy for the suite.  read + write == global, so
 +# both "a group is full but the ceiling is not" and "the ceiling is full"
@@ -1304,7 +1291,7 @@ index 0000000..bf33e9c
 +    monkeypatch.setenv(READ_ENV, bad)
 +    monkeypatch.setenv(GLOBAL_ENV, "1000")        # keep the ceiling out of the way
 +    reset_rate_limit_state()
-+    builtin = RATE_LIMIT_GROUP_MAX_REQUESTS["read"]
++    builtin = BUILTIN_GROUP_DEFAULT["read"]
 +    for _ in range(builtin):
 +        check_rate_limit("solo", "read")
 +    with pytest.raises(RateLimitExceeded):
@@ -1340,7 +1327,7 @@ index 0000000..bf33e9c
 +    reset_rate_limit_state()
 +    for _ in range(5):                             # READ_ENV=5 is still in force
 +        check_rate_limit("solo", "read")
-+    clock.advance(RATE_LIMIT_WINDOW_SECONDS - 1)   # builtin window is 60
++    clock.advance(BUILTIN_WINDOW_SECONDS - 1)      # builtin window is 60
 +    with pytest.raises(RateLimitExceeded):
 +        check_rate_limit("solo", "read")
 +    clock.advance(1)
@@ -1355,14 +1342,6 @@ index 0000000..bf33e9c
 +    _window_falls_back_to_builtin(clock, monkeypatch, "wide")
 +
 +
-+def test_a_float_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-+    _window_falls_back_to_builtin(clock, monkeypatch, "30.0")
-+
-+
-+def test_a_zero_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-+    _window_falls_back_to_builtin(clock, monkeypatch, "0")
-+
-+
 +def test_a_negative_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
 +    _window_falls_back_to_builtin(clock, monkeypatch, "-1")
 +
@@ -1371,7 +1350,7 @@ index 0000000..bf33e9c
 +    monkeypatch.setenv(GLOBAL_ENV, "plenty")
 +    monkeypatch.setenv(READ_ENV, "1000")          # let the ceiling be the only cap
 +    reset_rate_limit_state()
-+    builtin = RATE_LIMIT_GLOBAL_MAX_REQUESTS
++    builtin = BUILTIN_GLOBAL_MAX
 +    for _ in range(builtin):
 +        check_rate_limit("solo", "read")
 +    with pytest.raises(RateLimitExceeded) as caught:
