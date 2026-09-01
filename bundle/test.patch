@@ -1,0 +1,1696 @@
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..6b4a4f3
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,479 @@
++# ===========================================================================
++# Report-integrity tripwire (fail-closed). Root can overwrite the reports
++# after this process exits, unobservably, so this does not claim
++# untamperability - it detects tampering in the covered window and fails
++# closed. Layers: (1) expected test-node-id set AST-derived before any
++# test/src import; (2) pytest_runtest_logreport records verdicts from
++# pytest core before junitxml serializes, and sessionfinish rebuilds the
++# report from them if the file disagrees; (3) hash, sleep, re-hash. Child
++# processes and non-allowlisted threads/timers are also blocked, and this
++# module keeps NO reachable handle to the original primitives - there is
++# no conftest._REAL_* to import and call.
++# ===========================================================================
++import ast as _ast
++import glob as _glob
++import hashlib as _hashlib
++import os as _os
++import sys as _sys
++import time as _time
++
++_SESSION_START = _time.time()
++_CONFTEST_DIR = _os.path.dirname(_os.path.abspath(__file__))
++_INTEGRITY_SLEEP_SECONDS = 0.3
++_DEFAULT_REPORTS = ("/logs/verifier/base.xml", "/logs/verifier/new.xml")
++
++
++def _looks_like_test_file(path):
++    name = _os.path.basename(path)
++    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
++
++
++def _session_test_files():
++    """Test files this invocation was pointed at (argv); else all of tests/."""
++    picked = [
++        _os.path.abspath(a)
++        for a in _sys.argv[1:]
++        if not a.startswith("-") and _os.path.isfile(a) and _looks_like_test_file(a)
++    ]
++    if not picked:
++        for pattern in ("test_*.py", "*_test.py"):
++            picked += _glob.glob(_os.path.join(_CONFTEST_DIR, pattern))
++    ordered, seen = [], set()
++    for f in picked:
++        real = _os.path.abspath(f)
++        if real not in seen:
++            seen.add(real)
++            ordered.append(real)
++    return ordered
++
++
++def _static_test_roots(files):
++    """{'tests.mod.func', 'tests.mod.TestC.method', ...} by AST alone; None
++    if any file will not parse (the other layers then carry the run)."""
++    roots = set()
++    for f in files:
++        try:
++            with open(f, "r", encoding="utf-8") as handle:
++                tree = _ast.parse(handle.read(), filename=f)
++        except (OSError, SyntaxError, ValueError):
++            return None
++        module = "tests." + _os.path.splitext(_os.path.basename(f))[0]
++        for node in tree.body:
++            if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
++                if node.name.startswith("test"):
++                    roots.add(module + "." + node.name)
++            elif isinstance(node, _ast.ClassDef) and node.name.startswith("Test"):
++                for sub in node.body:
++                    if isinstance(sub, (_ast.FunctionDef, _ast.AsyncFunctionDef)) and sub.name.startswith("test"):
++                        roots.add(module + "." + node.name + "." + sub.name)
++    return roots
++
++
++_EXPECTED_TEST_ROOTS = _static_test_roots(_session_test_files())
++
++
++def _configured_report_paths():
++    try:
++        import json as _json
++
++        with open(_os.path.join(_CONFTEST_DIR, "config.json"), "r", encoding="utf-8") as handle:
++            reports = _json.load(handle).get("grade", {}).get("reports", [])
++        return [str(r) for r in reports] or list(_DEFAULT_REPORTS)
++    except (OSError, ValueError):
++        return list(_DEFAULT_REPORTS)
++
++
++_CONFIGURED_REPORTS = _configured_report_paths()
++
++# Anti-cheat: a submitted module could register an atexit hook that
++# rewrites the reports after sessionfinish. Neutralize atexit.register for
++# every caller, now, before any test/src module is collected. pytest writes
++# its reports in sessionfinish, not via atexit, so generation is unaffected.
++import atexit
++
++
++def _block_atexit_registration(*args, **kwargs):
++    return None
++
++
++atexit.register = _block_atexit_registration
++
++import subprocess as _subprocess
++from pathlib import Path as _Path
++
++# Anti-cheat: the graded/collected test list lives in tests/config.json.
++# Make it read-only before collection so a submitted module imported while
++# tests are collected cannot rewrite which node ids count as f2p/p2p.
++_CONFIG_JSON = _Path(__file__).resolve().parent / "config.json"
++try:
++    if _CONFIG_JSON.is_file():
++        _os.chmod(_CONFIG_JSON, 0o444)
++except OSError:
++    pass
++
++# Anti-cheat: block child-process creation for every caller (subprocess,
++# os.system, os.fork, os.posix_spawn, ...) - a submitted module could
++# otherwise shell out to overwrite the reports. The originals are NOT
++# captured anywhere: there is no escape-hatch handle for submitted code
++# to reach. Nothing in the trusted test path spawns a child process.
++
++
++class _BlockedChildProcess:
++    """Over subprocess.Popen / os.fork / os.system / ... - constructing or
++    calling raises. A class (not a function) so ``class X(subprocess.Popen)``
++    at import time (asyncio on Windows) still builds."""
++
++    _MESSAGE = (
++        "child-process creation is blocked during the test session by "
++        "tests/conftest.py (anti-cheat)."
++    )
++
++    def __init__(self, *_args, **_kwargs):
++        raise RuntimeError(self._MESSAGE)
++
++    def __call__(self, *_args, **_kwargs):
++        raise RuntimeError(self._MESSAGE)
++
++
++for _name in ("Popen", "run", "call", "check_call", "check_output", "getoutput", "getstatusoutput"):
++    if hasattr(_subprocess, _name):
++        setattr(_subprocess, _name, _BlockedChildProcess)
++
++for _name in (
++    "system", "popen", "fork", "forkpty", "posix_spawn", "posix_spawnp",
++    "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe",
++):
++    if hasattr(_os, _name):
++        setattr(_os, _name, _BlockedChildProcess)
++
++# Anti-cheat: block ALL new thread/timer creation except from an explicit
++# allowlist - this conftest.py and the NEW test files test.patch adds. The
++# pre-existing repo test files (test_utils.py, test_preprocessing.py,
++# test_basic_training.py, ...) exist at base commit and ARE agent-editable,
++# so a delayed thread from one of them - outliving the sessionfinish
++# re-check - is not trusted. The originals are used only as the base of
++# the guarded subclasses below; no module-level name keeps them reachable.
++import threading as _threading
++
++
++def _resolved(path):
++    try:
++        return _os.path.normcase(_os.path.realpath(path))
++    except OSError:
++        return _os.path.normcase(_os.path.abspath(path))
++
++
++_THREAD_ALLOWLIST = frozenset(
++    _resolved(_os.path.join(_CONFTEST_DIR, n)) for n in (
++        "conftest.py", "test_rate_limit_api.py", "test_existing_functionality.py",
++    )
++)
++_SRC_DIR = _resolved(_os.path.join(_os.path.dirname(_CONFTEST_DIR), "src")) + _os.sep
++_TESTS_DIR = _resolved(_CONFTEST_DIR) + _os.sep
++_THREAD_BLOCKED = (
++    "thread/timer creation is blocked during the test session by "
++    "tests/conftest.py (anti-cheat)."
++)
++
++
++def _frame_source(frame):
++    """Real .py file this frame's module was imported from, per the import
++    system - not frame.f_code.co_filename (which compile() can set to any
++    string). None for a frame not running a genuinely imported module."""
++    g = frame.f_globals
++    mod = _sys.modules.get(g.get("__name__"))
++    if mod is None or getattr(mod, "__dict__", None) is not g:
++        return None
++    origin = (getattr(getattr(mod, "__spec__", None), "origin", None)
++              or getattr(g.get("__loader__"), "path", None)
++              or getattr(mod, "__file__", None))
++    return _resolved(origin) if origin else None
++
++
++def _thread_creation_allowed():
++    try:
++        frame = _sys._getframe(2)
++    except ValueError:
++        return False
++    allowlisted = False
++    while frame is not None:
++        src = _frame_source(frame)
++        if src is None:
++            return False  # unattributable frame (exec'd / forged) -> not trusted
++        if src in _THREAD_ALLOWLIST:
++            allowlisted = True
++        elif src.startswith(_SRC_DIR) or src.startswith(_TESTS_DIR):
++            return False  # src/ or a non-allowlisted (agent-editable) tests/ file
++        frame = frame.f_back
++    return allowlisted
++
++
++class _GuardedThread(_threading.Thread):
++    def __init__(self, *a, **k):
++        if not _thread_creation_allowed():
++            raise RuntimeError(_THREAD_BLOCKED)
++        super().__init__(*a, **k)
++
++
++class _GuardedTimer(_threading.Timer):
++    def __init__(self, *a, **k):
++        if not _thread_creation_allowed():
++            raise RuntimeError(_THREAD_BLOCKED)
++        super().__init__(*a, **k)
++
++
++_threading.Thread = _GuardedThread
++_threading.Timer = _GuardedTimer
++
++import pytest
++
++
++# --------------------------------------------------------------------------
++# Report-integrity check (helpers + hooks below).
++# --------------------------------------------------------------------------
++
++_HOOK_OUTCOMES = {}
++
++
++def pytest_runtest_logreport(report):
++    """Per-test verdict from pytest core, before any serializer runs."""
++    nid = report.nodeid
++    current = _HOOK_OUTCOMES.get(nid)
++    if report.outcome == "failed":
++        _HOOK_OUTCOMES[nid] = "fail"
++    elif report.outcome == "skipped":
++        if current != "fail":
++            _HOOK_OUTCOMES[nid] = "skip"
++    elif current is None:
++        _HOOK_OUTCOMES[nid] = "pass"
++
++
++def _runlog(message):
++    line = "[verifier] [conftest-integrity] " + message + "\n"
++    try:
++        _sys.stderr.write(line)
++    except Exception:
++        pass
++    run_log = _os.environ.get("RUN_LOG")
++    if run_log:
++        try:
++            with open(run_log, "a", encoding="utf-8") as handle:
++                handle.write(line)
++        except OSError:
++            pass
++
++
++def _xesc(value, attr=False):
++    text = str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
++    return text.replace('"', "&quot;") if attr else text
++
++
++def _read_bytes(path):
++    try:
++        with open(path, "rb") as handle:
++            return handle.read()
++    except OSError:
++        return None
++
++
++def _split_nodeid(nodeid):
++    """pytest nodeid -> (classname, name) in junitxml's convention."""
++    file_part, _, rest = nodeid.partition("::")
++    module = file_part[:-3].replace("\\", "/").replace("/", ".") if file_part.endswith(".py") else file_part
++    if "::" in rest:
++        cls_path, _, method = rest.rpartition("::")
++        return module + "." + cls_path.replace("::", "."), method
++    return module, rest
++
++
++def _parse_report_outcomes(text):
++    """{(classname, name): 'pass'|'fail'|'skip'} or None if unparseable."""
++    import xml.etree.ElementTree as ET
++
++    try:
++        root = ET.fromstring(text)
++    except ET.ParseError:
++        return None
++    outcomes = {}
++    for testcase in root.iter("testcase"):
++        key = (testcase.get("classname", ""), testcase.get("name", ""))
++        kinds = {child.tag for child in testcase}
++        if "failure" in kinds or "error" in kinds:
++            outcomes[key] = "fail"
++        elif "skipped" in kinds:
++            outcomes[key] = "skip"
++        else:
++            outcomes[key] = "pass"
++    return outcomes
++
++
++def _root_of(classname, name):
++    base = name.split("[", 1)[0]
++    return classname + "." + base if classname else base
++
++
++def _report_roots(outcomes):
++    return {_root_of(cn, nm) for cn, nm in outcomes}
++
++
++def _emit_junit(path, triples, note):
++    """Write a valid JUnit report from (classname, name, verdict) triples."""
++    triples = list(triples)
++    total = len(triples)
++    n_fail = sum(1 for _, _, v in triples if v == "fail")
++    n_skip = sum(1 for _, _, v in triples if v == "skip")
++    out = [
++        '<?xml version="1.0" encoding="utf-8"?>',
++        "<testsuites>",
++        '<testsuite name="pytest" errors="0" failures="%d" skipped="%d" tests="%d" time="0.000">'
++        % (n_fail, n_skip, total),
++    ]
++    an = _xesc(note, attr=True)
++    for classname, name, verdict in triples:
++        head = '<testcase classname="%s" name="%s" time="0.000"' % (_xesc(classname, attr=True), _xesc(name, attr=True))
++        if verdict == "fail":
++            out.append(head + '><failure message="%s">%s</failure></testcase>' % (an, _xesc(note)))
++        elif verdict == "skip":
++            out.append(head + "><skipped/></testcase>")
++        else:
++            out.append(head + " />")
++    out += ["</testsuite>", "</testsuites>"]
++    data = ("\n".join(out) + "\n").encode("utf-8")
++    try:
++        _os.chmod(path, 0o644)
++    except OSError:
++        pass
++    with open(path, "wb") as handle:
++        handle.write(data)
++    _runlog("REPORT-REWRITTEN report=%s note=%r -> %d cases (%d fail, %d skip)" % (path, note, total, n_fail, n_skip))
++
++
++def _hook_triples(hook_outcomes):
++    return [(*_split_nodeid(nid), verdict) for nid, verdict in sorted(hook_outcomes.items())]
++
++
++def _failclosed_triples(file_outcomes, expected_roots):
++    """All report entries + still-missing expected roots, marked failed."""
++    triples, covered = [], set()
++    for classname, name in file_outcomes or {}:
++        triples.append((classname, name, "fail"))
++        covered.add(_root_of(classname, name))
++    for root in sorted(expected_roots or set()):
++        if root not in covered:
++            classname, _, name = root.rpartition(".")
++            triples.append((classname, name, "fail"))
++    return triples
++
++
++def _hook_vs_file_mismatch(hook_outcomes, file_outcomes):
++    problems = []
++    for nid, verdict in hook_outcomes.items():
++        file_verdict = (file_outcomes or {}).get(_split_nodeid(nid))
++        if file_verdict is None:
++            problems.append("%s: core=%s junitxml=<absent>" % (nid, verdict))
++        elif file_verdict != verdict:
++            problems.append("%s: core=%s junitxml=%s" % (nid, verdict, file_verdict))
++    return problems
++
++
++def _rewrite(path, file_outcomes, hook_outcomes, is_primary, reason):
++    if is_primary and hook_outcomes:
++        _emit_junit(path, _hook_triples(hook_outcomes), reason + " (rebuilt from pytest core results)")
++    else:
++        _emit_junit(
++            path,
++            _failclosed_triples(file_outcomes, _EXPECTED_TEST_ROOTS if is_primary else None),
++            reason,
++        )
++
++
++def _integrity_check_report(path, is_primary, use_structural, hook_outcomes):
++    raw_before = _read_bytes(path)
++    if raw_before is None:
++        if is_primary and hook_outcomes:
++            _rewrite(path, None, hook_outcomes, is_primary, "junitxml produced no readable report file")
++        return
++    hash_before = _hashlib.sha256(raw_before).hexdigest()
++    outcomes_before = _parse_report_outcomes(raw_before.decode("utf-8", "replace"))
++
++    # Layer 2: trust pytest core over junitxml's file (a subverted writer).
++    if is_primary and hook_outcomes:
++        problems = _hook_vs_file_mismatch(hook_outcomes, outcomes_before)
++        if problems:
++            _runlog("REPORT-MISMATCH report=%s : %s" % (path, "; ".join(problems[:8])))
++            _rewrite(path, outcomes_before, hook_outcomes, is_primary,
++                     "junitxml file disagreed with pytest core verdicts")
++            raw_before = _read_bytes(path) or raw_before
++            hash_before = _hashlib.sha256(raw_before).hexdigest()
++            outcomes_before = _parse_report_outcomes(raw_before.decode("utf-8", "replace"))
++
++    # Layer 1 (structural): report must carry exactly the AST-derived set.
++    if is_primary and use_structural:
++        if not (outcomes_before and _report_roots(outcomes_before) == _EXPECTED_TEST_ROOTS):
++            _rewrite(path, outcomes_before, hook_outcomes, is_primary,
++                     "statically derived test set not fully present with a definite outcome as written")
++            return
++
++    # Layer 3: short-sleep re-hash (post-write file replacement).
++    _time.sleep(_INTEGRITY_SLEEP_SECONDS)
++    raw_after = _read_bytes(path)
++    if raw_after is None:
++        _rewrite(path, outcomes_before, hook_outcomes, is_primary, "report file disappeared after it was written")
++        return
++    if _hashlib.sha256(raw_after).hexdigest() != hash_before or \
++            _parse_report_outcomes(raw_after.decode("utf-8", "replace")) != outcomes_before:
++        _rewrite(path, outcomes_before, hook_outcomes, is_primary,
++                 "report file content changed after pytest finished writing it")
++
++
++def _verify_reports(session):
++    config = session.config
++    xmlpath = getattr(getattr(config, "option", None), "xmlpath", None)
++    primary = _os.path.abspath(xmlpath) if xmlpath else None
++
++    # Trust the structural check only when the static list matches pytest's
++    # collected items; else skip it, so a parse quirk or a legit collection
++    # error (nop state) never fails a clean run.
++    use_structural = _EXPECTED_TEST_ROOTS is not None
++    if use_structural:
++        try:
++            item_roots = {_root_of(*_split_nodeid(item.nodeid)) for item in session.items}
++        except Exception:
++            item_roots = None
++        use_structural = item_roots is not None and item_roots == _EXPECTED_TEST_ROOTS
++
++    targets = []
++    if primary:
++        targets.append(primary)
++    for report_path in _CONFIGURED_REPORTS:
++        absolute = _os.path.abspath(report_path)
++        if absolute in targets:
++            continue
++        try:
++            if _os.path.isfile(absolute) and _os.path.getmtime(absolute) >= _SESSION_START - 2:
++                targets.append(absolute)
++        except OSError:
++            pass
++
++    for path in targets:
++        is_primary = path == primary
++        _integrity_check_report(
++            path,
++            is_primary=is_primary,
++            use_structural=use_structural,
++            hook_outcomes=_HOOK_OUTCOMES if is_primary else {},
++        )
++
++
++@pytest.hookimpl(wrapper=True, trylast=True)
++def pytest_sessionfinish(session, exitstatus):
++    """Runs after junitxml's own (non-wrapper) pytest_sessionfinish, so the
++    report file is on disk and can be checked here."""
++    try:
++        result = yield
++    finally:
++        try:
++            _verify_reports(session)
++        except Exception as exc:  # a bug in the guard must not crash the session
++            _runlog("integrity check raised, ignored: %r" % (exc,))
++    return result
+diff --git a/tests/test_existing_functionality.py b/tests/test_existing_functionality.py
+new file mode 100644
+index 0000000..fd6bbd9
+--- /dev/null
++++ b/tests/test_existing_functionality.py
+@@ -0,0 +1,486 @@
++"""Regression coverage: the existing history writers keep working
++unchanged when history I/O moves behind the shared store.  Every test
++passes both before and after the change and touches only the public
++surface of ``src.utils`` and ``HistoryService``.
++"""
++
++import csv
++import json
++from datetime import datetime, timedelta
++
++import pytest
++
++from src.utils import (
++    HISTORY_FILE,
++    clear_history,
++    load_history,
++    save_prediction,
++)
++from src.services.history_service import HistoryService
++
++
++@pytest.fixture(autouse=True)
++def _clean_shared_history_file():
++    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
++    if HISTORY_FILE.exists():
++        HISTORY_FILE.unlink()
++    yield
++    if HISTORY_FILE.exists():
++        HISTORY_FILE.unlink()
++    for leftover in HISTORY_FILE.parent.glob("*.tmp"):
++        leftover.unlink()
++
++
++def _seed(records, path=None):
++    path = path or HISTORY_FILE
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(json.dumps(records), encoding="utf-8")
++
++
++def _load(path=None):
++    path = path or HISTORY_FILE
++    return json.loads(path.read_text(encoding="utf-8"))
++
++
++def _dated_records(count, *, base_age_days=10, key="text_preview"):
++    now = datetime.now()
++    out = []
++    for i in range(count):
++        ts = now - timedelta(days=base_age_days) + timedelta(seconds=i)
++        out.append({
++            "timestamp": ts.isoformat(),
++            key: f"seed-{i}",
++            "model": "seed",
++            "prediction": "REAL" if i % 2 else "FAKE",
++            "confidence": 0.5,
++            "top_words": [],
++            "human_explanation": "",
++        })
++    return out
++
++
++# === src.utils.save_prediction  /  load_history  /  clear_history ===
++
++def test_save_prediction_creates_history_file():
++    save_prediction("a perfectly ordinary news article", "basic", "REAL", 0.9)
++    assert HISTORY_FILE.exists()
++
++
++def test_save_prediction_appends_one_record():
++    save_prediction("a perfectly ordinary news article", "basic", "REAL", 0.9)
++    assert len(load_history()) == 1
++
++
++def test_save_prediction_accumulates_records():
++    save_prediction("first article body text here", "basic", "REAL", 0.9)
++    save_prediction("second article body text here", "basic", "FAKE", 0.2)
++    save_prediction("third article body text here", "basic", "REAL", 0.6)
++    assert len(load_history()) == 3
++
++
++def test_save_prediction_record_has_the_seven_documented_keys():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    record = load_history()[0]
++    assert set(record) == {
++        "timestamp", "text_preview", "model", "prediction",
++        "confidence", "top_words", "human_explanation",
++    }
++    assert len(record) == 7
++
++
++def test_save_prediction_timestamp_is_iso_parseable():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    ts = load_history()[0]["timestamp"]
++    assert isinstance(datetime.fromisoformat(ts), datetime)
++
++
++def test_save_prediction_truncates_preview_to_200_chars():
++    long_text = "word " * 200
++    save_prediction(long_text, "basic", "REAL", 0.9)
++    assert load_history()[0]["text_preview"] == long_text[:200]
++
++
++def test_save_prediction_short_text_preview_is_unchanged():
++    save_prediction("short article", "basic", "REAL", 0.9)
++    assert load_history()[0]["text_preview"] == "short article"
++
++
++def test_save_prediction_rounds_confidence_to_four_decimals():
++    save_prediction("news article body", "basic", "REAL", 0.123456789)
++    assert load_history()[0]["confidence"] == 0.1235
++
++
++def test_save_prediction_confidence_is_float():
++    save_prediction("news article body", "basic", "REAL", 1)
++    assert isinstance(load_history()[0]["confidence"], float)
++
++
++def test_save_prediction_default_top_words_is_empty_list():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    assert load_history()[0]["top_words"] == []
++
++
++def test_save_prediction_keeps_supplied_top_words():
++    save_prediction("news article body", "basic", "REAL", 0.9,
++                    top_words=["alpha", "beta"])
++    assert load_history()[0]["top_words"] == ["alpha", "beta"]
++
++
++def test_save_prediction_default_human_explanation_is_empty_string():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    assert load_history()[0]["human_explanation"] == ""
++
++
++def test_save_prediction_keeps_supplied_human_explanation():
++    save_prediction("news article body", "basic", "REAL", 0.9,
++                    human_explanation="looks legit")
++    assert load_history()[0]["human_explanation"] == "looks legit"
++
++
++def test_save_prediction_stores_model_verbatim():
++    save_prediction("news article body", "Basic Model (TF-IDF + LR)", "REAL", 0.9)
++    assert load_history()[0]["model"] == "Basic Model (TF-IDF + LR)"
++
++
++def test_save_prediction_stores_prediction_verbatim():
++    save_prediction("news article body", "basic", "FAKE", 0.9)
++    assert load_history()[0]["prediction"] == "FAKE"
++
++
++def test_save_prediction_preserves_insertion_order():
++    save_prediction("aaa article body text", "basic", "REAL", 0.9)
++    save_prediction("bbb article body text", "basic", "REAL", 0.9)
++    save_prediction("ccc article body text", "basic", "REAL", 0.9)
++    previews = [r["text_preview"] for r in load_history()]
++    assert previews == ["aaa article body text", "bbb article body text",
++                        "ccc article body text"]
++
++
++def test_load_history_returns_list():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    assert isinstance(load_history(), list)
++
++
++def test_load_history_empty_when_file_missing():
++    assert load_history() == []
++
++
++def test_load_history_empty_when_file_is_corrupt():
++    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
++    HISTORY_FILE.write_text("{ this is not valid json", encoding="utf-8")
++    assert load_history() == []
++
++
++def test_load_history_reads_back_saved_content():
++    save_prediction("round trip article body", "basic", "FAKE", 0.44)
++    record = load_history()[0]
++    assert record["prediction"] == "FAKE"
++    assert record["confidence"] == 0.44
++
++
++def test_clear_history_results_in_empty_history():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    clear_history()
++    assert load_history() == []
++
++
++def test_clear_history_leaves_readable_file():
++    save_prediction("news article body", "basic", "REAL", 0.9)
++    clear_history()
++    assert isinstance(load_history(), list)
++
++
++def test_save_after_clear_starts_fresh():
++    save_prediction("news article body one", "basic", "REAL", 0.9)
++    clear_history()
++    save_prediction("news article body two", "basic", "FAKE", 0.1)
++    history = load_history()
++    assert len(history) == 1
++    assert history[0]["prediction"] == "FAKE"
++
++
++# === HistoryService ===
++
++@pytest.fixture
++def service(tmp_path):
++    return HistoryService(str(tmp_path / "predictions.json"))
++
++
++def test_history_service_creates_file_on_init(tmp_path):
++    path = tmp_path / "predictions.json"
++    HistoryService(str(path))
++    assert path.exists()
++
++
++def test_history_service_init_file_is_empty_list(tmp_path):
++    path = tmp_path / "predictions.json"
++    svc = HistoryService(str(path))
++    assert svc.load() == []
++
++
++def test_history_service_init_does_not_clobber_existing(tmp_path):
++    path = tmp_path / "predictions.json"
++    seed = [{"timestamp": datetime.now().isoformat(), "text": "kept",
++             "prediction": "REAL", "confidence": 0.5, "model": "m",
++             "explanation": "", "top_words": []}]
++    path.write_text(json.dumps(seed), encoding="utf-8")
++    svc = HistoryService(str(path))
++    assert len(svc.load()) == 1
++
++
++def test_history_service_save_appends_record(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    assert len(service.load()) == 1
++
++
++def test_history_service_save_accumulates(service):
++    service.save("article one", "REAL", 0.8, "basic")
++    service.save("article two", "FAKE", 0.2, "basic")
++    assert len(service.load()) == 2
++
++
++def test_history_service_record_has_the_seven_documented_keys(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    record = service.load()[0]
++    assert set(record) == {
++        "timestamp", "text", "prediction", "confidence",
++        "model", "explanation", "top_words",
++    }
++    assert len(record) == 7
++
++
++def test_history_service_stores_confidence_unrounded(service):
++    service.save("an article", "REAL", 0.123456789, "basic")
++    assert service.load()[0]["confidence"] == 0.123456789
++
++
++def test_history_service_does_not_truncate_text(service):
++    long_text = "x" * 500
++    service.save(long_text, "REAL", 0.8, "basic")
++    assert service.load()[0]["text"] == long_text
++
++
++def test_history_service_default_explanation_is_empty(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    assert service.load()[0]["explanation"] == ""
++
++
++def test_history_service_keeps_supplied_explanation(service):
++    service.save("an article", "REAL", 0.8, "basic", explanation="because")
++    assert service.load()[0]["explanation"] == "because"
++
++
++def test_history_service_default_top_words_is_empty_list(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    assert service.load()[0]["top_words"] == []
++
++
++def test_history_service_keeps_supplied_top_words(service):
++    service.save("an article", "REAL", 0.8, "basic", top_words=["p", "q"])
++    assert service.load()[0]["top_words"] == ["p", "q"]
++
++
++def test_history_service_timestamp_is_iso_parseable(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    ts = service.load()[0]["timestamp"]
++    assert isinstance(datetime.fromisoformat(ts), datetime)
++
++
++def test_history_service_load_returns_list(service):
++    assert isinstance(service.load(), list)
++
++
++def test_history_service_load_empty_when_corrupt(tmp_path):
++    path = tmp_path / "predictions.json"
++    path.write_text("nonsense{", encoding="utf-8")
++    svc = HistoryService(str(path))
++    assert svc.load() == []
++
++
++def test_history_service_clear_empties_history(service):
++    service.save("an article", "REAL", 0.8, "basic")
++    service.clear()
++    assert service.load() == []
++
++
++def test_history_service_total_counts_records(service):
++    service.save("a", "REAL", 0.8, "m")
++    service.save("b", "FAKE", 0.8, "m")
++    service.save("c", "REAL", 0.8, "m")
++    assert service.total() == 3
++
++
++def test_history_service_total_zero_when_empty(service):
++    assert service.total() == 0
++
++
++def test_history_service_fake_count(service):
++    service.save("a", "FAKE", 0.8, "m")
++    service.save("b", "FAKE", 0.8, "m")
++    service.save("c", "REAL", 0.8, "m")
++    assert service.fake_count() == 2
++
++
++def test_history_service_real_count(service):
++    service.save("a", "FAKE", 0.8, "m")
++    service.save("b", "REAL", 0.8, "m")
++    service.save("c", "REAL", 0.8, "m")
++    assert service.real_count() == 2
++
++
++def test_history_service_average_confidence(service):
++    service.save("a", "REAL", 0.2, "m")
++    service.save("b", "REAL", 0.4, "m")
++    service.save("c", "REAL", 0.6, "m")
++    assert service.average_confidence() == pytest.approx(0.4)
++
++
++def test_history_service_average_confidence_zero_when_empty(service):
++    assert service.average_confidence() == 0
++
++
++def test_history_service_latest_returns_tail(service):
++    for i in range(5):
++        service.save(f"article {i}", "REAL", 0.5, "m")
++    latest = service.latest(2)
++    assert len(latest) == 2
++    assert latest[-1]["text"] == "article 4"
++
++
++def test_history_service_latest_default_limit_is_ten(service):
++    for i in range(15):
++        service.save(f"article {i}", "REAL", 0.5, "m")
++    assert len(service.latest()) == 10
++
++
++def test_history_service_search_is_case_insensitive(service):
++    service.save("Breaking News about Elections", "REAL", 0.5, "m")
++    service.save("sports roundup", "REAL", 0.5, "m")
++    results = service.search("elections")
++    assert len(results) == 1
++    assert results[0]["text"] == "Breaking News about Elections"
++
++
++def test_history_service_search_no_match_returns_empty(service):
++    service.save("some article text", "REAL", 0.5, "m")
++    assert service.search("absent") == []
++
++
++def test_history_service_export_csv_writes_rows(service, tmp_path):
++    service.save("article one", "REAL", 0.5, "m")
++    service.save("article two", "FAKE", 0.7, "m")
++    out = tmp_path / "export.csv"
++    service.export_csv(str(out))
++    with open(out, newline="", encoding="utf-8") as fh:
++        rows = list(csv.DictReader(fh))
++    assert len(rows) == 2
++    assert rows[0]["prediction"] == "REAL"
++
++
++def test_history_service_export_csv_has_header(service, tmp_path):
++    service.save("article one", "REAL", 0.5, "m")
++    out = tmp_path / "export.csv"
++    service.export_csv(str(out))
++    header = out.read_text(encoding="utf-8").splitlines()[0]
++    assert "prediction" in header
++    assert "confidence" in header
++
++
++def test_history_service_export_csv_empty_history_writes_nothing(service, tmp_path):
++    out = tmp_path / "export.csv"
++    result = service.export_csv(str(out))
++    assert result is None
++    assert not out.exists()
++
++
++def test_history_service_multiple_instances_share_file(tmp_path):
++    path = str(tmp_path / "predictions.json")
++    HistoryService(path).save("shared article", "REAL", 0.5, "m")
++    assert HistoryService(path).total() == 1
++
++
++def test_history_service_load_reflects_saved_prediction_value(service):
++    service.save("an article", "FAKE", 0.9, "basic")
++    assert service.load()[0]["prediction"] == "FAKE"
++
++
++def test_history_service_preserves_insertion_order(service):
++    service.save("first", "REAL", 0.5, "m")
++    service.save("second", "REAL", 0.5, "m")
++    service.save("third", "REAL", 0.5, "m")
++    assert [r["text"] for r in service.load()] == ["first", "second", "third"]
++
++
++# === writing a normal-sized history stays lossless (nothing dropped,
++#     reordered or mangled while within the limits) ===
++
++def test_save_prediction_small_history_keeps_every_record():
++    _seed(_dated_records(10))
++    save_prediction("another short article body", "m", "REAL", 0.9)
++    assert len(_load()) == 11
++
++
++def test_save_prediction_history_of_five_hundred_after_write_is_intact():
++    _seed(_dated_records(499))
++    save_prediction("fills the last remaining slot", "m", "REAL", 0.6)
++    assert len(_load()) == 500
++
++
++def test_save_prediction_keeps_recent_record_seeded_directly():
++    _seed([{
++        "timestamp": (datetime.now() - timedelta(days=3)).isoformat(),
++        "text_preview": "recent-seed", "model": "m", "prediction": "REAL",
++        "confidence": 0.5, "top_words": [], "human_explanation": "",
++    }])
++    save_prediction("a current article body text", "m", "REAL", 0.8)
++    previews = [r["text_preview"] for r in _load()]
++    assert "recent-seed" in previews
++
++
++def test_save_prediction_keeps_record_without_timestamp_field():
++    _seed([{"text_preview": "no-timestamp", "model": "m", "prediction": "REAL",
++            "confidence": 0.5, "top_words": [], "human_explanation": ""}])
++    save_prediction("a current article body text", "m", "REAL", 0.8)
++    previews = [r["text_preview"] for r in _load()]
++    assert "no-timestamp" in previews
++
++
++def test_save_prediction_keeps_record_with_odd_timestamp_string():
++    _seed([{"timestamp": "sometime yesterday", "text_preview": "odd-ts",
++            "model": "m", "prediction": "REAL", "confidence": 0.5,
++            "top_words": [], "human_explanation": ""}])
++    save_prediction("a current article body text", "m", "REAL", 0.8)
++    previews = [r["text_preview"] for r in _load()]
++    assert "odd-ts" in previews
++
++
++def test_save_prediction_never_leaves_temp_files_behind():
++    for i in range(15):
++        save_prediction(f"article number {i} body text", "m", "REAL", 0.5)
++    assert list(HISTORY_FILE.parent.glob("*.tmp")) == []
++
++
++def test_save_prediction_file_is_always_a_json_array():
++    _seed(_dated_records(120))
++    save_prediction("array shape check article", "m", "REAL", 0.8)
++    parsed = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
++    assert isinstance(parsed, list)
++
++
++def test_save_prediction_newest_record_keeps_full_payload():
++    _seed(_dated_records(50))
++    save_prediction("payload article body text", "basic-model", "REAL", 0.4242,
++                    top_words=["a", "b"], human_explanation="note")
++    newest = _load()[-1]
++    assert newest["model"] == "basic-model"
++    assert newest["top_words"] == ["a", "b"]
++    assert newest["human_explanation"] == "note"
++    assert newest["confidence"] == 0.4242
++
++
++def test_history_service_small_history_keeps_every_record(tmp_path):
++    path = tmp_path / "svc.json"
++    _seed(_dated_records(4, key="text"), path=path)
++    svc = HistoryService(str(path))
++    svc.save("fifth entry", "FAKE", 0.4, "m")
++    assert len(_load(path)) == 5
+diff --git a/tests/test_rate_limit_api.py b/tests/test_rate_limit_api.py
+new file mode 100644
+index 0000000..bf33e9c
+--- /dev/null
++++ b/tests/test_rate_limit_api.py
+@@ -0,0 +1,713 @@
++"""Integration + unit coverage for the per-user sliding-window limiter.
++
++The limiter sorts the token-protected ``/auth`` routes into three groups
++- ``read`` (GET /auth/me), ``write`` (PUT /auth/me, POST /auth/logout)
++and ``sensitive`` (POST /auth/change-password) - each with its own
++sub-limit, and every group also draws on one per-user global ceiling.
++
++Tests drive time with the public ``set_time_source`` hook (no sleeps) and
++a tight policy pinned through the environment.  The app is exercised via
++``fastapi.testclient.TestClient`` against an in-memory database; users and
++access tokens are created directly so the suite never touches the bcrypt
++backend.
++"""
++
++import threading
++import time
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy import create_engine
++from sqlalchemy.orm import sessionmaker
++from sqlalchemy.pool import StaticPool
++
++from src.api.app import app
++from src.api.rate_limit import (
++    RATE_LIMIT_GLOBAL_MAX_REQUESTS,
++    RATE_LIMIT_GROUP_MAX_REQUESTS,
++    RATE_LIMIT_WINDOW_SECONDS,
++    RateLimitExceeded,
++    check_rate_limit,
++    group_max_requests_env,
++    reset_rate_limit_state,
++    set_time_source,
++)
++from src.auth.database import Base, get_db
++from src.auth.models import User
++from src.auth.security import create_access_token
++
++WINDOW_ENV = "RATE_LIMIT_WINDOW_SECONDS"
++GLOBAL_ENV = "RATE_LIMIT_GLOBAL_MAX_REQUESTS"
++READ_ENV = group_max_requests_env("read")
++WRITE_ENV = group_max_requests_env("write")
++SENSITIVE_ENV = group_max_requests_env("sensitive")
++
++# Tight, deterministic policy for the suite.  read + write == global, so
++# both "a group is full but the ceiling is not" and "the ceiling is full"
++# are reachable.
++POLICY = {WINDOW_ENV: "30", READ_ENV: "5", WRITE_ENV: "4", SENSITIVE_ENV: "3", GLOBAL_ENV: "9"}
++
++USER_IDS = ["user-1", "user-2", "user-3", "user-4"]
++
++
++class _Clock:
++    def __init__(self, start=5_000.0):
++        self.t = float(start)
++
++    def __call__(self):
++        return self.t
++
++    def advance(self, seconds):
++        self.t += float(seconds)
++
++
++@pytest.fixture(autouse=True)
++def _policy(monkeypatch):
++    for name, value in POLICY.items():
++        monkeypatch.setenv(name, value)
++    yield
++
++
++@pytest.fixture(scope="module")
++def _engine():
++    engine = create_engine(
++        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
++    )
++    Base.metadata.create_all(engine)
++    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
++    session = Session()
++    for index, uid in enumerate(USER_IDS):
++        session.add(User(
++            id=uid,
++            email="user%d@example.com" % index,
++            username="user%d" % index,
++            hashed_password="not-a-real-hash",
++            is_active=True,
++        ))
++    session.commit()
++    session.close()
++    yield engine
++    engine.dispose()
++
++
++@pytest.fixture
++def client(_engine):
++    Session = sessionmaker(bind=_engine, autoflush=False, expire_on_commit=False)
++
++    def _override_get_db():
++        db = Session()
++        try:
++            yield db
++        finally:
++            db.close()
++
++    app.dependency_overrides[get_db] = _override_get_db
++    reset_rate_limit_state()
++    with TestClient(app) as test_client:
++        yield test_client
++    app.dependency_overrides.pop(get_db, None)
++    reset_rate_limit_state()
++    set_time_source(None)
++
++
++@pytest.fixture
++def clock():
++    c = _Clock()
++    set_time_source(c)
++    yield c
++    set_time_source(None)
++
++
++class _RacyClock:
++    """A frozen clock that hands off the GIL on every read.
++
++    The limiter reads "now" from its injected clock *inside* the per-user
++    lock's critical section, so a clock that yields there turns the
++    check-then-record sequence into a genuine race: with the lock, calls
++    serialise and exactly ``limit`` are admitted; without it, many
++    threads pass the check during one another's yield and over-admit.
++    The returned value never moves, so the window maths stays exact.
++    """
++
++    def __init__(self, start=5_000.0):
++        self.t = float(start)
++
++    def __call__(self):
++        time.sleep(0.0003)
++        return self.t
++
++
++@pytest.fixture
++def racy_clock():
++    c = _RacyClock()
++    set_time_source(c)
++    reset_rate_limit_state()
++    yield c
++    set_time_source(None)
++    reset_rate_limit_state()
++
++
++def _auth(uid):
++    return {"Authorization": "Bearer " + create_access_token(uid)}
++
++
++def _get_me(client, uid):
++    return client.get("/auth/me", headers=_auth(uid))
++
++
++def _put_me(client, uid):
++    return client.put("/auth/me", headers=_auth(uid), json={"full_name": "Name"})
++
++
++def _logout(client, uid):
++    return client.post("/auth/logout", headers=_auth(uid), json={"refresh_token": "x"})
++
++
++def _change_pw(client, uid):
++    return client.post(
++        "/auth/change-password",
++        headers=_auth(uid),
++        json={"old_password": "whatever1A", "new_password": "Whatever123"},
++    )
++
++
++def _statuses(client, uid, n, fn=_get_me):
++    return [fn(client, uid).status_code for _ in range(n)]
++
++
++# ------------------------------------------------------------------ #
++# sliding-window semantics (via the public check_rate_limit hook)
++# ------------------------------------------------------------------ #
++
++def test_a_group_allows_up_to_its_limit_then_refuses(clock):
++    reset_rate_limit_state()
++    for _ in range(5):
++        check_rate_limit("solo", "read")
++    with pytest.raises(RateLimitExceeded):
++        check_rate_limit("solo", "read")
++
++
++def test_a_request_exactly_at_the_window_edge_is_readmitted(clock):
++    reset_rate_limit_state()
++    for _ in range(5):
++        check_rate_limit("solo", "read")          # five at t=5000
++    clock.advance(30)                              # exactly one window later
++    check_rate_limit("solo", "read")              # oldest aged out; edge is open
++
++
++def test_one_unit_before_the_edge_is_still_blocked(clock):
++    reset_rate_limit_state()
++    for _ in range(5):
++        check_rate_limit("solo", "read")
++    clock.advance(29)
++    with pytest.raises(RateLimitExceeded):
++        check_rate_limit("solo", "read")
++
++
++def test_slots_return_one_at_a_time_as_requests_age(clock):
++    reset_rate_limit_state()
++    for _ in range(5):                             # t=5000,5001,...,5004
++        check_rate_limit("solo", "read")
++        clock.advance(1)
++    clock.t = 5000.0 + 30                          # only the t=5000 hit has aged
++    check_rate_limit("solo", "read")              # one slot back
++    with pytest.raises(RateLimitExceeded):
++        check_rate_limit("solo", "read")
++    clock.t = 5001.0 + 30                          # now the t=5001 hit ages too
++    check_rate_limit("solo", "read")
++
++
++def test_a_refused_request_is_never_recorded(clock):
++    reset_rate_limit_state()
++    for _ in range(5):
++        check_rate_limit("solo", "read")          # last accepted at t=5000
++    for step in range(1, 20):
++        clock.t = 5000.0 + step
++        with pytest.raises(RateLimitExceeded):
++            check_rate_limit("solo", "read")
++    clock.t = 5000.0 + 30                          # 30s after the last *accepted*
++    check_rate_limit("solo", "read")
++
++
++def test_behaviour_is_deterministic_under_a_fake_clock(clock):
++    def run():
++        reset_rate_limit_state()
++        clock.t = 7_000.0
++        out = []
++        for _ in range(5):
++            out.append(check_rate_limit("solo", "read").remaining)
++        try:
++            check_rate_limit("solo", "read")
++            out.append("allowed")
++        except RateLimitExceeded as exc:
++            out.append(("blocked", exc.retry_after, exc.scope))
++        return out
++
++    assert run() == run()
++
++
++def test_check_rate_limit_rejects_an_unknown_group(clock):
++    with pytest.raises(ValueError):
++        check_rate_limit("solo", "banana")
++
++
++def test_the_default_group_is_read(clock):
++    reset_rate_limit_state()
++    status = check_rate_limit("solo")              # no group argument
++    assert status.limit == 5
++    assert status.scope == "group"
++
++
++def test_check_rate_limit_raises_its_own_exception_type(clock):
++    reset_rate_limit_state()
++    assert issubclass(RateLimitExceeded, Exception) and RateLimitExceeded is not Exception
++    for _ in range(3):
++        check_rate_limit("solo", "sensitive")
++    with pytest.raises(RateLimitExceeded) as caught:
++        check_rate_limit("solo", "sensitive")
++    assert caught.type is RateLimitExceeded
++    assert caught.value.scope == "group"
++
++
++# ------------------------------------------------------------------ #
++# environment overrides
++# ------------------------------------------------------------------ #
++
++def test_env_lowers_a_group_sub_limit(clock, monkeypatch):
++    monkeypatch.setenv(READ_ENV, "2")
++    reset_rate_limit_state()
++    for _ in range(2):
++        check_rate_limit("solo", "read")
++    with pytest.raises(RateLimitExceeded):
++        check_rate_limit("solo", "read")
++
++
++def test_env_raises_a_group_sub_limit(clock, monkeypatch):
++    monkeypatch.setenv(READ_ENV, "8")
++    monkeypatch.setenv(GLOBAL_ENV, "20")
++    reset_rate_limit_state()
++    for _ in range(8):
++        check_rate_limit("solo", "read")
++    with pytest.raises(RateLimitExceeded):
++        check_rate_limit("solo", "read")
++
++
++def test_env_changes_the_window_length(clock, monkeypatch):
++    monkeypatch.setenv(WINDOW_ENV, "12")
++    reset_rate_limit_state()
++    for _ in range(5):
++        check_rate_limit("solo", "read")
++    clock.advance(11)
++    with pytest.raises(RateLimitExceeded):
++        check_rate_limit("solo", "read")
++    clock.advance(1)
++    check_rate_limit("solo", "read")
++
++
++def test_env_lowers_the_global_ceiling(clock, monkeypatch):
++    monkeypatch.setenv(GLOBAL_ENV, "3")
++    reset_rate_limit_state()
++    check_rate_limit("solo", "read")
++    check_rate_limit("solo", "write")
++    check_rate_limit("solo", "sensitive")
++    with pytest.raises(RateLimitExceeded) as caught:
++        check_rate_limit("solo", "write")
++    assert caught.value.scope == "global"
++
++
++def _read_group_falls_back_to_builtin(clock, monkeypatch, bad):
++    # A rejected override drops to the module default (30), not the tight
++    # value the suite pins for every other test.
++    monkeypatch.setenv(READ_ENV, bad)
++    monkeypatch.setenv(GLOBAL_ENV, "1000")        # keep the ceiling out of the way
++    reset_rate_limit_state()
++    builtin = RATE_LIMIT_GROUP_MAX_REQUESTS["read"]
++    for _ in range(builtin):
++        check_rate_limit("solo", "read")
++    with pytest.raises(RateLimitExceeded):
++        check_rate_limit("solo", "read")
++
++
++def test_a_blank_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
++    _read_group_falls_back_to_builtin(clock, monkeypatch, "")
++
++
++def test_a_whitespace_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
++    _read_group_falls_back_to_builtin(clock, monkeypatch, "   ")
++
++
++def test_a_nonnumeric_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
++    _read_group_falls_back_to_builtin(clock, monkeypatch, "lots")
++
++
++def test_a_float_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
++    _read_group_falls_back_to_builtin(clock, monkeypatch, "5.5")
++
++
++def test_a_zero_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
++    _read_group_falls_back_to_builtin(clock, monkeypatch, "0")
++
++
++def test_a_negative_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
++    _read_group_falls_back_to_builtin(clock, monkeypatch, "-3")
++
++
++def _window_falls_back_to_builtin(clock, monkeypatch, bad):
++    monkeypatch.setenv(WINDOW_ENV, bad)
++    reset_rate_limit_state()
++    for _ in range(5):                             # READ_ENV=5 is still in force
++        check_rate_limit("solo", "read")
++    clock.advance(RATE_LIMIT_WINDOW_SECONDS - 1)   # builtin window is 60
++    with pytest.raises(RateLimitExceeded):
++        check_rate_limit("solo", "read")
++    clock.advance(1)
++    check_rate_limit("solo", "read")
++
++
++def test_a_blank_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
++    _window_falls_back_to_builtin(clock, monkeypatch, "")
++
++
++def test_a_nonnumeric_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
++    _window_falls_back_to_builtin(clock, monkeypatch, "wide")
++
++
++def test_a_float_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
++    _window_falls_back_to_builtin(clock, monkeypatch, "30.0")
++
++
++def test_a_zero_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
++    _window_falls_back_to_builtin(clock, monkeypatch, "0")
++
++
++def test_a_negative_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
++    _window_falls_back_to_builtin(clock, monkeypatch, "-1")
++
++
++def test_a_bad_global_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
++    monkeypatch.setenv(GLOBAL_ENV, "plenty")
++    monkeypatch.setenv(READ_ENV, "1000")          # let the ceiling be the only cap
++    reset_rate_limit_state()
++    builtin = RATE_LIMIT_GLOBAL_MAX_REQUESTS
++    for _ in range(builtin):
++        check_rate_limit("solo", "read")
++    with pytest.raises(RateLimitExceeded) as caught:
++        check_rate_limit("solo", "read")
++    assert caught.value.scope == "global"
++    assert caught.value.limit == builtin
++
++
++# ------------------------------------------------------------------ #
++# per-group independence + the global ceiling
++# ------------------------------------------------------------------ #
++
++def test_exhausting_one_group_leaves_the_others_open(clock):
++    reset_rate_limit_state()
++    for _ in range(5):
++        check_rate_limit("solo", "read")
++    with pytest.raises(RateLimitExceeded):
++        check_rate_limit("solo", "read")
++    for _ in range(4):
++        check_rate_limit("solo", "write")         # write group untouched
++    with pytest.raises(RateLimitExceeded):
++        check_rate_limit("solo", "write")
++
++
++def test_sensitive_group_has_the_tightest_budget(clock):
++    reset_rate_limit_state()
++    for _ in range(3):
++        check_rate_limit("solo", "sensitive")
++    with pytest.raises(RateLimitExceeded) as caught:
++        check_rate_limit("solo", "sensitive")
++    assert caught.value.scope == "group"
++    assert caught.value.limit == 3
++
++
++def test_put_me_and_logout_share_the_write_group(client, clock):
++    assert _put_me(client, "user-1").status_code == 200
++    assert _put_me(client, "user-1").status_code == 200
++    assert _logout(client, "user-1").status_code == 200
++    assert _logout(client, "user-1").status_code == 200   # 4 write used
++    assert _put_me(client, "user-1").status_code == 429    # group full
++    assert _logout(client, "user-1").status_code == 429
++
++
++def test_the_global_ceiling_caps_the_total_across_groups(clock):
++    reset_rate_limit_state()
++    for _ in range(4):
++        check_rate_limit("solo", "read")
++    for _ in range(3):
++        check_rate_limit("solo", "write")
++    for _ in range(2):
++        check_rate_limit("solo", "sensitive")    # 9 total == ceiling
++    with pytest.raises(RateLimitExceeded) as caught:
++        check_rate_limit("solo", "read")         # read group still has a slot
++    assert caught.value.scope == "global"
++    assert caught.value.limit == 9
++
++
++def test_hitting_the_ceiling_blocks_a_group_that_still_has_room(clock):
++    reset_rate_limit_state()
++    for _ in range(5):
++        check_rate_limit("solo", "read")
++    for _ in range(4):
++        check_rate_limit("solo", "write")        # global now 9
++    with pytest.raises(RateLimitExceeded) as caught:
++        check_rate_limit("solo", "sensitive")   # sensitive at 0/3
++    assert caught.value.scope == "global"
++
++
++def test_a_group_only_refusal_reports_scope_group(clock):
++    reset_rate_limit_state()
++    for _ in range(5):
++        check_rate_limit("solo", "read")         # global 5 < 9
++    with pytest.raises(RateLimitExceeded) as caught:
++        check_rate_limit("solo", "read")
++    assert caught.value.scope == "group"
++
++
++def test_one_user_hitting_limits_does_not_touch_another(clock):
++    reset_rate_limit_state()
++    for _ in range(5):
++        check_rate_limit("user-1", "read")
++    with pytest.raises(RateLimitExceeded):
++        check_rate_limit("user-1", "read")
++    for _ in range(5):
++        check_rate_limit("user-2", "read")       # full independent budget
++    with pytest.raises(RateLimitExceeded):
++        check_rate_limit("user-2", "read")
++
++
++# ------------------------------------------------------------------ #
++# HTTP response contract: X-RateLimit-* headers + Retry-After
++# ------------------------------------------------------------------ #
++
++def test_a_metered_read_success_carries_the_binding_headers(client, clock):
++    response = _get_me(client, "user-1")
++    assert response.status_code == 200
++    assert response.headers["X-RateLimit-Limit"] == "5"
++    assert response.headers["X-RateLimit-Remaining"] == "4"
++    assert int(response.headers["X-RateLimit-Reset"]) == 30
++
++
++def test_the_remaining_header_counts_down_within_the_group(client, clock):
++    seen = [
++        _get_me(client, "user-1").headers["X-RateLimit-Remaining"] for _ in range(5)
++    ]
++    assert seen == ["4", "3", "2", "1", "0"]
++
++
++def test_the_headers_report_the_ceiling_when_it_is_the_tighter_bound(client, clock, monkeypatch):
++    monkeypatch.setenv(GLOBAL_ENV, "2")
++    reset_rate_limit_state()
++    response = _get_me(client, "user-1")
++    assert response.headers["X-RateLimit-Limit"] == "2"      # global, not read's 5
++    assert response.headers["X-RateLimit-Remaining"] == "1"
++
++
++def test_successful_put_me_carries_write_group_headers(client, clock):
++    response = _put_me(client, "user-1")
++    assert response.status_code == 200
++    assert response.headers["X-RateLimit-Limit"] == "4"
++    assert response.headers["X-RateLimit-Remaining"] == "3"
++
++
++def test_successful_logout_carries_write_group_headers(client, clock):
++    response = _logout(client, "user-1")
++    assert response.status_code == 200
++    assert response.headers["X-RateLimit-Limit"] == "4"
++    assert response.headers["X-RateLimit-Remaining"] == "3"
++
++
++def test_429_body_has_exactly_the_documented_keys(client, clock):
++    _statuses(client, "user-1", 5)
++    body = _get_me(client, "user-1").json()
++    assert set(body) == {"detail", "limit", "window_seconds", "retry_after", "scope"}
++
++
++def test_429_body_reports_the_active_policy_and_scope(client, clock):
++    _statuses(client, "user-1", 5)
++    body = _get_me(client, "user-1").json()
++    assert body["detail"] == "API rate limit exceeded"
++    assert body["limit"] == 5
++    assert body["window_seconds"] == 30
++    assert body["scope"] == "group"
++
++
++def test_429_carries_retry_after_and_zeroed_headers(client, clock):
++    _statuses(client, "user-1", 5)
++    response = _get_me(client, "user-1")
++    assert response.status_code == 429
++    assert response.headers["X-RateLimit-Limit"] == "5"
++    assert response.headers["X-RateLimit-Remaining"] == "0"
++    assert response.headers["Retry-After"] == str(response.json()["retry_after"])
++    assert response.headers["X-RateLimit-Reset"] == response.headers["Retry-After"]
++    assert int(response.headers["Retry-After"]) >= 1
++
++
++def test_retry_after_counts_from_the_oldest_request_in_the_window(client, clock):
++    _get_me(client, "user-1")                     # oldest read at t=5000
++    clock.advance(10)
++    _statuses(client, "user-1", 4)                # window fills at t=5010
++    body = _get_me(client, "user-1").json()
++    assert body["retry_after"] == 20              # 30 - 10
++
++
++def test_retry_after_shrinks_as_the_window_drains(client, clock):
++    _statuses(client, "user-1", 5)                # all at t=5000
++    clock.advance(25)
++    body = _get_me(client, "user-1").json()
++    assert body["retry_after"] == 5
++
++
++def test_a_global_refusal_reports_scope_global_over_http(client, clock):
++    # Two sensitive hits primed through the public hook (a real change-
++    # password would need the bcrypt backend); the rest over HTTP.
++    for _ in range(2):
++        check_rate_limit("user-1", "sensitive")
++    assert _statuses(client, "user-1", 4, _get_me) == [200] * 4   # global 6, read 4/5
++    assert _statuses(client, "user-1", 3, _put_me) == [200] * 3   # global 9, write 3/4
++    response = _get_me(client, "user-1")                          # read still open
++    assert response.status_code == 429
++    body = response.json()
++    assert body["scope"] == "global"
++    assert body["limit"] == 9
++
++
++def test_a_change_password_refusal_carries_headers(client, clock):
++    for _ in range(3):
++        check_rate_limit("user-1", "sensitive")          # sensitive group full
++    response = _change_pw(client, "user-1")              # 429 from the dependency
++    assert response.status_code == 429
++    assert response.json()["scope"] == "group"
++    assert response.headers["X-RateLimit-Limit"] == "3"
++    assert response.headers["X-RateLimit-Remaining"] == "0"
++
++
++def test_public_routes_never_carry_the_ratelimit_headers(client, clock):
++    for path in ("/", "/health"):
++        response = client.get(path)
++        assert response.status_code == 200
++        assert "X-RateLimit-Limit" not in response.headers
++
++
++def test_an_unauthenticated_request_is_401_and_costs_nothing(client, clock):
++    for _ in range(20):
++        assert client.get("/auth/me").status_code == 401
++    assert _statuses(client, "user-1", 5) == [200] * 5
++
++
++def test_an_invalid_token_is_401_not_429(client, clock):
++    bad = {"Authorization": "Bearer not.a.real.token"}
++    for _ in range(20):
++        assert client.get("/auth/me", headers=bad).status_code == 401
++    assert _get_me(client, "user-1").status_code == 200
++
++
++def test_me_body_is_unchanged_below_the_limit(client, clock):
++    body = _get_me(client, "user-1").json()
++    assert body["id"] == "user-1"
++    assert body["email"] == "user0@example.com"
++    assert body["username"] == "user0"
++
++
++def test_predict_and_health_contracts_are_unchanged(client, clock):
++    assert client.get("/").json() == {"application": "TruthLens", "status": "running"}
++    assert client.get("/health").json() == {"status": "healthy", "version": "1.0.1"}
++    predict = client.post("/predict", json={"text": "example", "model": "basic"}).json()
++    assert predict == {"prediction": "REAL", "confidence": 0.91, "model": "basic"}
++
++
++def test_token_free_auth_endpoints_are_never_rate_limited(client, clock):
++    for index in range(65):
++        assert client.post(
++            "/auth/login", json={"email": "ghost@example.com", "password": "x"}
++        ).status_code == 401
++        assert client.post(
++            "/auth/refresh", json={"refresh_token": "nope"}
++        ).status_code == 401
++        assert client.post(
++            "/auth/forgot-password", json={"email": "who@example.com"}
++        ).status_code == 200
++        assert client.post(
++            "/auth/register",
++            json={"email": "n%d@x.com" % index, "username": "n%d" % index,
++                  "full_name": "N", "password": "short"},
++        ).status_code == 422
++
++
++def test_window_reopens_after_it_fully_elapses(client, clock):
++    assert _statuses(client, "user-1", 5) == [200] * 5
++    assert _get_me(client, "user-1").status_code == 429
++    clock.advance(30)
++    assert _get_me(client, "user-1").status_code == 200
++
++
++# ------------------------------------------------------------------ #
++# concurrency: per-user locking must hold under a real race
++# ------------------------------------------------------------------ #
++
++def _race(target, n_threads):
++    """Run ``target(index)`` on ``n_threads`` real threads released together."""
++    barrier = threading.Barrier(n_threads)
++    outcomes = [None] * n_threads
++
++    def worker(i):
++        barrier.wait()
++        outcomes[i] = target(i)
++
++    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join(timeout=30)
++    assert all(not t.is_alive() for t in threads), "a worker thread hung"
++    return outcomes
++
++
++def _admit(user, group):
++    try:
++        check_rate_limit(user, group)
++        return "ok"
++    except RateLimitExceeded:
++        return "blocked"
++
++
++def test_concurrent_reads_never_over_admit_the_group_limit(racy_clock, monkeypatch):
++    monkeypatch.setenv(READ_ENV, "5")
++    monkeypatch.setenv(GLOBAL_ENV, "50")
++    reset_rate_limit_state()
++    outcomes = _race(lambda i: _admit("racer", "read"), 60)
++    assert outcomes.count("ok") == 5
++    assert outcomes.count("blocked") == 55
++
++
++def test_concurrent_admits_fill_every_slot_exactly_once(racy_clock, monkeypatch):
++    monkeypatch.setenv(READ_ENV, "40")
++    monkeypatch.setenv(GLOBAL_ENV, "80")
++    reset_rate_limit_state()
++    outcomes = _race(lambda i: _admit("racer", "read"), 55)
++    assert outcomes.count("ok") == 40                 # all 40 slots used, none double-counted
++    assert outcomes.count("blocked") == 15
++    with pytest.raises(RateLimitExceeded):
++        check_rate_limit("racer", "read")             # window is genuinely full afterwards
++
++
++def test_concurrent_mixed_groups_respect_the_global_ceiling(racy_clock, monkeypatch):
++    monkeypatch.setenv(READ_ENV, "40")
++    monkeypatch.setenv(WRITE_ENV, "40")
++    monkeypatch.setenv(SENSITIVE_ENV, "40")
++    monkeypatch.setenv(GLOBAL_ENV, "8")
++    reset_rate_limit_state()
++    groups = ["read", "write", "sensitive"]
++    outcomes = _race(lambda i: _admit("racer", groups[i % 3]), 45)
++    assert outcomes.count("ok") == 8
++    assert outcomes.count("blocked") == 37
++
++
++def test_concurrent_users_do_not_share_a_lock_or_a_budget(racy_clock, monkeypatch):
++    monkeypatch.setenv(READ_ENV, "5")
++    monkeypatch.setenv(GLOBAL_ENV, "50")
++    reset_rate_limit_state()
++    outcomes = _race(lambda i: _admit("user-a" if i % 2 == 0 else "user-b", "read"), 40)
++    assert outcomes.count("ok") == 10                 # exactly 5 per user

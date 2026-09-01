@@ -1,6 +1,11 @@
 from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
 
+from src.api.rate_limit import (
+    RateLimitExceeded,
+    rate_limit_exception_handler,
+    rate_limit_headers_middleware,
+)
 from src.auth.routes import router as auth_router
 from .routes import router
 
@@ -15,6 +20,12 @@ app = FastAPI(
 
 app.include_router(router)
 app.include_router(auth_router)
+
+# Per-user rate limiting on the token-protected endpoints answers with a
+# 429 carrying a Retry-After header once a user is over the limit, and
+# advertises the caller's standing on every metered response.
+app.add_exception_handler(RateLimitExceeded, rate_limit_exception_handler)
+app.middleware("http")(rate_limit_headers_middleware)
 
 
 def custom_openapi():

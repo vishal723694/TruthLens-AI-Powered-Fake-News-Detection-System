@@ -4,8 +4,9 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import jwt
 from fastapi import HTTPException, status
+from jose import jwt
+from jose.exceptions import JWTError
 from passlib.context import CryptContext
 
 from .config import get_settings
@@ -55,7 +56,7 @@ def create_password_reset_token(subject: str) -> str:
 def decode_token(token: str) -> dict[str, Any]:
     try:
         payload = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
-    except jwt.PyJWTError as exc:  # type: ignore[attr-defined]
+    except JWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token",

@@ -1,0 +1,947 @@
+diff --git a/src/api/__init__.py b/src/api/__init__.py
+new file mode 100644
+index 0000000..7e37de5
+--- /dev/null
++++ b/src/api/__init__.py
+@@ -0,0 +1,9 @@
++"""HTTP surface for TruthLens.
++
++This directory holds the FastAPI application (:mod:`src.api.app`), its
++request/response schemas and its routers.  It only became an importable
++package when per-user rate limiting was added; before that ``src/api/``
++had no ``__init__.py`` and ``import src.api.app`` resolved to the
++unrelated ``src/api.py`` shim instead.  Keeping this file here makes the
++package path unambiguous for every caller and for the test suite.
++"""
+diff --git a/src/api/app.py b/src/api/app.py
+index 656a09a..de3a79b 100644
+--- a/src/api/app.py
++++ b/src/api/app.py
+@@ -1,6 +1,11 @@
+ from fastapi import FastAPI
+ from fastapi.openapi.utils import get_openapi
+ 
++from src.api.rate_limit import (
++    RateLimitExceeded,
++    rate_limit_exception_handler,
++    rate_limit_headers_middleware,
++)
+ from src.auth.routes import router as auth_router
+ from .routes import router
+ 
+@@ -16,6 +21,12 @@ app = FastAPI(
+ app.include_router(router)
+ app.include_router(auth_router)
+ 
++# Per-user rate limiting on the token-protected endpoints answers with a
++# 429 carrying a Retry-After header once a user is over the limit, and
++# advertises the caller's standing on every metered response.
++app.add_exception_handler(RateLimitExceeded, rate_limit_exception_handler)
++app.middleware("http")(rate_limit_headers_middleware)
++
+ 
+ def custom_openapi():
+     if app.openapi_schema:
+diff --git a/src/api/rate_limit/__init__.py b/src/api/rate_limit/__init__.py
+new file mode 100644
+index 0000000..1c02f18
+--- /dev/null
++++ b/src/api/rate_limit/__init__.py
+@@ -0,0 +1,94 @@
++"""Per-user, per-group sliding-window rate limiting for the authenticated API.
++
++The token-protected ``/auth`` endpoints had no abuse protection: one
++access token could call them as fast as the network allowed.  This
++package adds a true sliding-window limiter in front of them.
++
++* The window slides - each check prunes a per-user timestamp log to
++  ``(now - window, now]``, so headroom returns gradually as old requests
++  age out rather than snapping back on a fixed boundary.
++* Requests are sorted into three groups - ``read``, ``write`` and
++  ``sensitive`` - each with its own sub-limit, and every group also draws
++  on one per-user global ceiling.  A request is refused when either its
++  group window or the global window is full.
++* Per-user state is mutated under a per-user lock, so concurrent requests
++  for the same user can never both pass a limit with room for one.
++* Every metered response (allowed or 429) carries ``X-RateLimit-Limit``,
++  ``X-RateLimit-Remaining`` and ``X-RateLimit-Reset`` for the binding
++  constraint; a 429 also carries ``Retry-After``.
++
++Everything is keyed by the token subject, never the client address, and
++all state is in memory.
++"""
++
++from __future__ import annotations
++
++from .clock import now, set_time_source
++from .config import (
++    GROUP_READ,
++    GROUP_SENSITIVE,
++    GROUP_WRITE,
++    GROUPS,
++    RATE_LIMIT_GLOBAL_MAX_REQUESTS,
++    RATE_LIMIT_GLOBAL_MAX_REQUESTS_ENV,
++    RATE_LIMIT_GROUP_MAX_REQUESTS,
++    RATE_LIMIT_WINDOW_SECONDS,
++    RATE_LIMIT_WINDOW_SECONDS_ENV,
++    get_global_max_requests,
++    get_group_max_requests,
++    get_window_seconds,
++    group_max_requests_env,
++)
++from .dependency import (
++    RATE_LIMIT_DETAIL,
++    rate_limit_exception_handler,
++    user_rate_limit,
++)
++from .errors import RateLimitExceeded
++from .limiter import (
++    DEFAULT_GROUP,
++    RateLimitStatus,
++    check_rate_limit,
++    reset_rate_limit_state,
++)
++from .middleware import (
++    LIMIT_HEADER,
++    REMAINING_HEADER,
++    RESET_HEADER,
++    rate_limit_headers_middleware,
++)
++from .store import SCOPE_GLOBAL, SCOPE_GROUP
++from .window import SlidingWindow
++
++__all__ = [
++    "now",
++    "set_time_source",
++    "GROUPS",
++    "GROUP_READ",
++    "GROUP_WRITE",
++    "GROUP_SENSITIVE",
++    "DEFAULT_GROUP",
++    "RATE_LIMIT_WINDOW_SECONDS",
++    "RATE_LIMIT_WINDOW_SECONDS_ENV",
++    "RATE_LIMIT_GLOBAL_MAX_REQUESTS",
++    "RATE_LIMIT_GLOBAL_MAX_REQUESTS_ENV",
++    "RATE_LIMIT_GROUP_MAX_REQUESTS",
++    "group_max_requests_env",
++    "get_window_seconds",
++    "get_global_max_requests",
++    "get_group_max_requests",
++    "check_rate_limit",
++    "reset_rate_limit_state",
++    "RateLimitStatus",
++    "RateLimitExceeded",
++    "SCOPE_GROUP",
++    "SCOPE_GLOBAL",
++    "SlidingWindow",
++    "user_rate_limit",
++    "rate_limit_exception_handler",
++    "rate_limit_headers_middleware",
++    "RATE_LIMIT_DETAIL",
++    "LIMIT_HEADER",
++    "REMAINING_HEADER",
++    "RESET_HEADER",
++]
+diff --git a/src/api/rate_limit/clock.py b/src/api/rate_limit/clock.py
+new file mode 100644
+index 0000000..3525e30
+--- /dev/null
++++ b/src/api/rate_limit/clock.py
+@@ -0,0 +1,41 @@
++"""The clock the rate limiter reads "now" from.
++
++Rate limiting is entirely about elapsed time, so the tests need a way to
++move time forward by an exact amount without sleeping.  Rather than let
++callers monkeypatch an internal, the limiter always asks this module for
++the current time and exposes one public hook to replace it.
++
++The real clock is :func:`time.monotonic`: it never goes backwards and is
++immune to system clock adjustments, which is what a fixed-window counter
++wants.  A test installs its own callable through :func:`set_time_source`
++and restores the real clock by passing ``None``.
++"""
++
++from __future__ import annotations
++
++import time
++from typing import Callable, Optional
++
++# ``None`` means "use the real monotonic clock".
++_time_source: Optional[Callable[[], float]] = None
++
++
++def set_time_source(func: Optional[Callable[[], float]]) -> None:
++    """Install the callable used as "now" by the rate limiter.
++
++    ``func`` takes no arguments and returns the current time as a float
++    number of seconds on an arbitrary but non-decreasing timeline.  Pass
++    ``None`` to go back to the real clock.  This is the only supported
++    way to control the limiter's sense of time.
++    """
++
++    global _time_source
++    _time_source = func
++
++
++def now() -> float:
++    """Return the current time in seconds from the installed source."""
++
++    if _time_source is not None:
++        return float(_time_source())
++    return time.monotonic()
+diff --git a/src/api/rate_limit/config.py b/src/api/rate_limit/config.py
+new file mode 100644
+index 0000000..bfbed52
+--- /dev/null
++++ b/src/api/rate_limit/config.py
+@@ -0,0 +1,105 @@
++"""Tunable quotas for the per-user API rate limiter.
++
++The policy has three moving parts, each with a built-in default that an
++environment variable of the same shape can override:
++
++``RATE_LIMIT_WINDOW_SECONDS``
++    Length of the rolling window every counter measures against, in
++    seconds.  Default ``60``.
++
++``RATE_LIMIT_GLOBAL_MAX_REQUESTS``
++    How many requests one authenticated user may make across *all*
++    rate-limited routes combined inside a single window.  Default ``40``.
++
++``RATE_LIMIT_<GROUP>_MAX_REQUESTS``
++    A per-group sub-limit.  ``<GROUP>`` is one of ``READ``, ``WRITE`` or
++    ``SENSITIVE``.  Defaults ``30`` / ``10`` / ``3``.
++
++The environment is read on every request so a long-running process picks
++up a change without a restart.  An override is honoured only when it is a
++base-10 integer greater than or equal to one; anything else - a missing
++variable, an empty or blank string, ``0``, a negative number, a float
++literal, plain text - is ignored and the built-in default applies.
++"""
++
++from __future__ import annotations
++
++import os
++from typing import Dict
++
++# Built-in defaults.  Public: a caller may import them to discover the
++# fallback numbers without touching the environment.
++RATE_LIMIT_WINDOW_SECONDS = 60
++RATE_LIMIT_GLOBAL_MAX_REQUESTS = 40
++
++# The three route groups and their default sub-limits.
++GROUP_READ = "read"
++GROUP_WRITE = "write"
++GROUP_SENSITIVE = "sensitive"
++GROUPS = (GROUP_READ, GROUP_WRITE, GROUP_SENSITIVE)
++
++RATE_LIMIT_GROUP_MAX_REQUESTS: Dict[str, int] = {
++    GROUP_READ: 30,
++    GROUP_WRITE: 10,
++    GROUP_SENSITIVE: 3,
++}
++
++# Environment variable names.
++RATE_LIMIT_WINDOW_SECONDS_ENV = "RATE_LIMIT_WINDOW_SECONDS"
++RATE_LIMIT_GLOBAL_MAX_REQUESTS_ENV = "RATE_LIMIT_GLOBAL_MAX_REQUESTS"
++
++
++def group_max_requests_env(group: str) -> str:
++    """The env var name that overrides ``group``'s sub-limit."""
++
++    return "RATE_LIMIT_%s_MAX_REQUESTS" % group.upper()
++
++
++def _positive_int_from_env(name: str, default: int) -> int:
++    """Return a whole number of at least one from ``os.environ[name]``.
++
++    Every failure mode - unset, blank, non-numeric, a float string, zero
++    or negative - collapses to ``default``.
++    """
++
++    raw = os.environ.get(name)
++    if raw is None:
++        return default
++
++    raw = raw.strip()
++    if not raw:
++        return default
++
++    try:
++        value = int(raw, 10)
++    except (TypeError, ValueError):
++        return default
++
++    if value < 1:
++        return default
++
++    return value
++
++
++def get_window_seconds() -> int:
++    """Resolve the active window length in seconds (override or default)."""
++
++    return _positive_int_from_env(RATE_LIMIT_WINDOW_SECONDS_ENV, RATE_LIMIT_WINDOW_SECONDS)
++
++
++def get_global_max_requests() -> int:
++    """Resolve the active per-user global ceiling (override or default)."""
++
++    return _positive_int_from_env(
++        RATE_LIMIT_GLOBAL_MAX_REQUESTS_ENV, RATE_LIMIT_GLOBAL_MAX_REQUESTS
++    )
++
++
++def get_group_max_requests(group: str) -> int:
++    """Resolve the active sub-limit for ``group`` (override or default)."""
++
++    try:
++        default = RATE_LIMIT_GROUP_MAX_REQUESTS[group]
++    except KeyError:
++        raise ValueError("unknown rate-limit group: %r" % (group,))
++    return _positive_int_from_env(group_max_requests_env(group), default)
+diff --git a/src/api/rate_limit/dependency.py b/src/api/rate_limit/dependency.py
+new file mode 100644
+index 0000000..c672654
+--- /dev/null
++++ b/src/api/rate_limit/dependency.py
+@@ -0,0 +1,75 @@
++"""Glue between the limiter and FastAPI.
++
++:func:`user_rate_limit` builds a dependency bound to one route group.  It
++resolves in the same chain as the existing authentication dependency -
++reusing ``get_current_user_id`` - so it only ever fires for a request
++that has already presented a valid access token; an anonymous or
++bad-token request fails auth first and is never counted.  On an allowed
++request the dependency stashes the returned
++:class:`~src.api.rate_limit.limiter.RateLimitStatus` on ``request.state``
++for :func:`src.api.rate_limit.middleware.rate_limit_headers_middleware`
++to turn into the ``X-RateLimit-*`` headers.
++
++:func:`rate_limit_exception_handler` renders
++:class:`RateLimitExceeded` as the 429.  Its body has exactly these keys -
++``detail``, ``limit``, ``window_seconds``, ``retry_after``, ``scope`` -
++``retry_after`` is echoed in the ``Retry-After`` header, and the same
++``X-RateLimit-*`` headers an allowed call would carry are attached with
++``X-RateLimit-Remaining`` pinned at zero.
++"""
++
++from __future__ import annotations
++
++from typing import Callable
++
++from fastapi import Depends, Request
++from fastapi.responses import JSONResponse
++
++from src.auth.deps import get_current_user_id
++
++from .config import GROUPS
++from .errors import RateLimitExceeded
++from .limiter import check_rate_limit
++from .middleware import LIMIT_HEADER, REMAINING_HEADER, RESET_HEADER, STATE_ATTR
++
++RATE_LIMIT_DETAIL = "API rate limit exceeded"
++
++
++def user_rate_limit(group: str) -> Callable[..., None]:
++    """Return a dependency that meters the caller against ``group``.
++
++    ``group`` is one of ``"read"``, ``"write"`` or ``"sensitive"``.  Each
++    group has its own sub-limit, and every group also draws on the single
++    per-user global ceiling, so heavy use of one group eats the headroom
++    the others share.
++    """
++
++    if group not in GROUPS:
++        raise ValueError("unknown rate-limit group: %r" % (group,))
++
++    def _dependency(request: Request, user_id: str = Depends(get_current_user_id)) -> None:
++        status = check_rate_limit(user_id, group)
++        setattr(request.state, STATE_ATTR, status)
++
++    return _dependency
++
++
++async def rate_limit_exception_handler(request: Request, exc: RateLimitExceeded) -> JSONResponse:
++    """Render :class:`RateLimitExceeded` as an HTTP 429 response."""
++
++    return JSONResponse(
++        status_code=429,
++        content={
++            "detail": RATE_LIMIT_DETAIL,
++            "limit": exc.limit,
++            "window_seconds": exc.window_seconds,
++            "retry_after": exc.retry_after,
++            "scope": exc.scope,
++        },
++        headers={
++            "Retry-After": str(exc.retry_after),
++            LIMIT_HEADER: str(exc.limit),
++            REMAINING_HEADER: "0",
++            RESET_HEADER: str(exc.retry_after),
++        },
++    )
+diff --git a/src/api/rate_limit/errors.py b/src/api/rate_limit/errors.py
+new file mode 100644
+index 0000000..864b46d
+--- /dev/null
++++ b/src/api/rate_limit/errors.py
+@@ -0,0 +1,26 @@
++"""The signal raised when a user has spent a request budget."""
++
++from __future__ import annotations
++
++
++class RateLimitExceeded(Exception):
++    """Raised by the limiter when a user is over a limit.
++
++    It carries everything the HTTP layer needs to build the 429 response:
++    ``retry_after`` (whole seconds until the binding window frees a slot,
++    never below one), the ``limit`` and ``window_seconds`` that were in
++    force, and ``scope`` - ``"group"`` when a per-group sub-limit was the
++    binding constraint, ``"global"`` when the per-user ceiling was.
++    """
++
++    def __init__(
++        self, *, retry_after: int, limit: int, window_seconds: int, scope: str
++    ) -> None:
++        self.retry_after = int(retry_after)
++        self.limit = int(limit)
++        self.window_seconds = int(window_seconds)
++        self.scope = str(scope)
++        super().__init__(
++            "%s rate limit of %d requests per %d s exceeded; retry after %d s"
++            % (self.scope, self.limit, self.window_seconds, self.retry_after)
++        )
+diff --git a/src/api/rate_limit/limiter.py b/src/api/rate_limit/limiter.py
+new file mode 100644
+index 0000000..46a6eb5
+--- /dev/null
++++ b/src/api/rate_limit/limiter.py
+@@ -0,0 +1,106 @@
++"""Public entry point: apply the active policy to one request.
++
++:func:`check_rate_limit` is the single call every consumer uses - the
++FastAPI dependency, and any test.  It reads the quotas from
++:mod:`src.api.rate_limit.config` (so an environment change is picked up
++on the very next request), reads "now" from
++:mod:`src.api.rate_limit.clock` (so tests drive the window with a fake
++clock instead of sleeping), and hands the work to the process-wide
++thread-safe :class:`~src.api.rate_limit.store.RateLimitStore`.
++
++An allowed request returns a :class:`RateLimitStatus` describing the
++binding constraint.  A blocked request raises
++:class:`~src.api.rate_limit.errors.RateLimitExceeded`.
++"""
++
++from __future__ import annotations
++
++from .clock import now as _now
++from .config import (
++    GROUPS,
++    get_global_max_requests,
++    get_group_max_requests,
++    get_window_seconds,
++)
++from .errors import RateLimitExceeded
++from .store import RateLimitStore
++
++DEFAULT_GROUP = "read"
++
++
++class RateLimitStatus:
++    """Where a caller stands after an accepted request.
++
++    Every field describes the *binding* constraint - whichever of the
++    caller's per-group sub-limit and their global ceiling has the least
++    room left right now (ties go to the global ceiling):
++
++    ``scope``
++        ``"group"`` or ``"global"``.
++    ``limit``
++        that constraint's ceiling.
++    ``remaining``
++        requests still available under it this window, floored at zero.
++    ``reset_after``
++        whole seconds until that constraint's oldest counted request ages
++        out and a slot frees (between one and ``window_seconds``).
++    """
++
++    __slots__ = ("scope", "limit", "remaining", "reset_after", "window_seconds")
++
++    def __init__(
++        self, *, scope: str, limit: int, remaining: int, reset_after: int, window_seconds: int
++    ) -> None:
++        self.scope = str(scope)
++        self.limit = int(limit)
++        self.remaining = max(0, int(remaining))
++        self.reset_after = int(reset_after)
++        self.window_seconds = int(window_seconds)
++
++
++# One store for the whole process.
++_store = RateLimitStore()
++
++
++def check_rate_limit(user_id: str, group: str = DEFAULT_GROUP) -> RateLimitStatus:
++    """Register one request from ``user_id`` against ``group``.
++
++    Raises :class:`RateLimitExceeded` when the per-group sub-limit or the
++    global per-user ceiling is already full for this window; otherwise
++    records the request against both windows and returns a
++    :class:`RateLimitStatus`.
++    """
++
++    if group not in GROUPS:
++        raise ValueError("unknown rate-limit group: %r" % (group,))
++
++    decision = _store.evaluate(
++        user_id,
++        group,
++        group_limit=get_group_max_requests(group),
++        global_limit=get_global_max_requests(),
++        window=get_window_seconds(),
++        clock=_now,
++    )
++
++    if not decision.allowed:
++        raise RateLimitExceeded(
++            retry_after=decision.retry_after,
++            limit=decision.limit,
++            window_seconds=decision.window_seconds,
++            scope=decision.scope,
++        )
++
++    return RateLimitStatus(
++        scope=decision.scope,
++        limit=decision.limit,
++        remaining=decision.remaining,
++        reset_after=decision.reset_after,
++        window_seconds=decision.window_seconds,
++    )
++
++
++def reset_rate_limit_state() -> None:
++    """Clear every user's windows and locks (used to isolate tests)."""
++
++    _store.reset()
+diff --git a/src/api/rate_limit/middleware.py b/src/api/rate_limit/middleware.py
+new file mode 100644
+index 0000000..4c4dc1d
+--- /dev/null
++++ b/src/api/rate_limit/middleware.py
+@@ -0,0 +1,44 @@
++"""HTTP middleware that advertises each caller's rate-limit standing.
++
++The metering decision is made in the route dependency
++(:func:`src.api.rate_limit.dependency.user_rate_limit`).  When a request
++is allowed the dependency leaves a
++:class:`~src.api.rate_limit.limiter.RateLimitStatus` on ``request.state``;
++this middleware runs after the route and, if that value is present,
++copies the *binding* constraint onto the outgoing response as three
++headers:
++
++``X-RateLimit-Limit``
++    the binding ceiling (per-group sub-limit or global, whichever bound),
++``X-RateLimit-Remaining``
++    requests still available under it this window (never negative),
++``X-RateLimit-Reset``
++    whole seconds until that constraint's oldest counted request ages out.
++
++Responses that were never metered - the public routes, anything that
++failed authentication - carry none of these headers.  The 429 response
++is built with its own copy of the headers by the exception handler,
++because a rejected request never reaches ``request.state``.
++"""
++
++from __future__ import annotations
++
++from starlette.requests import Request
++
++LIMIT_HEADER = "X-RateLimit-Limit"
++REMAINING_HEADER = "X-RateLimit-Remaining"
++RESET_HEADER = "X-RateLimit-Reset"
++
++STATE_ATTR = "rate_limit"
++
++
++async def rate_limit_headers_middleware(request: Request, call_next):
++    """Attach the ``X-RateLimit-*`` headers to any metered response."""
++
++    response = await call_next(request)
++    status = getattr(request.state, STATE_ATTR, None)
++    if status is not None:
++        response.headers[LIMIT_HEADER] = str(status.limit)
++        response.headers[REMAINING_HEADER] = str(status.remaining)
++        response.headers[RESET_HEADER] = str(status.reset_after)
++    return response
+diff --git a/src/api/rate_limit/store.py b/src/api/rate_limit/store.py
+new file mode 100644
+index 0000000..f21a550
+--- /dev/null
++++ b/src/api/rate_limit/store.py
+@@ -0,0 +1,193 @@
++"""Thread-safe per-user, per-group state for the rate limiter.
++
++Every authenticated user gets their own :class:`threading.Lock`.  A
++rate-limit decision for that user - read "now", prune the windows, read
++the counts, decide admit or reject, and on admit append the new
++timestamp to both the group window and the global window - happens
++entirely while that one lock is held, so two requests racing for the
++same user can never both slip past a limit that only had room for one,
++and no accepted request is ever lost.  "Now" is read from the injected
++clock *inside* the lock so the timestamp a slot is stamped with is the
++instant the slot is actually taken, not the instant the request queued.
++Different users take different locks and never wait on each other.
++
++State is two dictionaries of :class:`~src.api.rate_limit.window.SlidingWindow`
++keyed by ``(user_id, scope)`` where ``scope`` is a group name or the
++sentinel global scope.  Nothing is persisted; a process restart starts
++everyone from empty.
++"""
++
++from __future__ import annotations
++
++import threading
++from typing import Callable, Dict, Tuple
++
++from .window import SlidingWindow
++
++GLOBAL_SCOPE = "__global__"
++
++# 429 body / header ``scope`` values.
++SCOPE_GROUP = "group"
++SCOPE_GLOBAL = "global"
++
++
++class Decision:
++    """The outcome of one rate-limit check.
++
++    ``limit`` / ``remaining`` / ``reset_after`` describe the *binding*
++    constraint at that instant - whichever of the per-group sub-limit and
++    the global ceiling leaves the caller with the least headroom (ties go
++    to the global ceiling).  ``retry_after`` is zero on an allowed
++    request and, on a rejected one, the whole number of seconds until the
++    binding window frees a slot.
++    """
++
++    __slots__ = (
++        "allowed",
++        "scope",
++        "limit",
++        "remaining",
++        "reset_after",
++        "retry_after",
++        "window_seconds",
++    )
++
++    def __init__(
++        self,
++        *,
++        allowed: bool,
++        scope: str,
++        limit: int,
++        remaining: int,
++        reset_after: int,
++        retry_after: int,
++        window_seconds: int,
++    ) -> None:
++        self.allowed = bool(allowed)
++        self.scope = scope
++        self.limit = int(limit)
++        self.remaining = max(0, int(remaining))
++        self.reset_after = int(reset_after)
++        self.retry_after = int(retry_after)
++        self.window_seconds = int(window_seconds)
++
++
++_Key = Tuple[str, str]
++
++
++class RateLimitStore:
++    """Holds every user's sliding windows behind per-user locks."""
++
++    def __init__(self) -> None:
++        self._registry_lock = threading.Lock()
++        self._user_locks: Dict[str, threading.Lock] = {}
++        self._windows: Dict[_Key, SlidingWindow] = {}
++
++    # -- structure helpers (registry lock only) --------------------------
++
++    def _user_lock(self, user_id: str) -> threading.Lock:
++        with self._registry_lock:
++            lock = self._user_locks.get(user_id)
++            if lock is None:
++                lock = threading.Lock()
++                self._user_locks[user_id] = lock
++            return lock
++
++    def _window(self, user_id: str, scope: str) -> SlidingWindow:
++        key = (user_id, scope)
++        with self._registry_lock:
++            win = self._windows.get(key)
++            if win is None:
++                win = SlidingWindow()
++                self._windows[key] = win
++            return win
++
++    # -- the one decision entry point ----------------------------------
++
++    def evaluate(
++        self,
++        user_id: str,
++        group: str,
++        *,
++        group_limit: int,
++        global_limit: int,
++        window: float,
++        clock: Callable[[], float],
++    ) -> Decision:
++        """Read the clock, prune, decide, and (only on admit) record - all
++        under the user lock."""
++
++        user_id = str(user_id)
++        group = str(group)
++        with self._user_lock(user_id):
++            now = float(clock())
++            group_win = self._window(user_id, group)
++            global_win = self._window(user_id, GLOBAL_SCOPE)
++
++            group_win.prune(now, window)
++            global_win.prune(now, window)
++
++            group_full = group_win.count() >= group_limit
++            global_full = global_win.count() >= global_limit
++
++            if group_full or global_full:
++                scope = SCOPE_GLOBAL if global_full else SCOPE_GROUP
++                limit = global_limit if global_full else group_limit
++                waits = []
++                if global_full:
++                    waits.append(global_win.reset_after(now, window))
++                if group_full:
++                    waits.append(group_win.reset_after(now, window))
++                reset_after = max(waits)
++                return Decision(
++                    allowed=False,
++                    scope=scope,
++                    limit=limit,
++                    remaining=0,
++                    reset_after=reset_after,
++                    retry_after=reset_after,
++                    window_seconds=int(window),
++                )
++
++            # Stamp the granted slot with a fresh reading, so under
++            # contention the recorded time is when the request was
++            # actually admitted (after any wait on the user lock), not
++            # when it first entered the check.
++            stamp = float(clock())
++            group_win.add(stamp)
++            global_win.add(stamp)
++
++            group_remaining = group_limit - group_win.count()
++            global_remaining = global_limit - global_win.count()
++
++            if global_remaining <= group_remaining:
++                scope, limit, remaining, chosen = (
++                    SCOPE_GLOBAL,
++                    global_limit,
++                    global_remaining,
++                    global_win,
++                )
++            else:
++                scope, limit, remaining, chosen = (
++                    SCOPE_GROUP,
++                    group_limit,
++                    group_remaining,
++                    group_win,
++                )
++
++            return Decision(
++                allowed=True,
++                scope=scope,
++                limit=limit,
++                remaining=remaining,
++                reset_after=chosen.reset_after(now, window),
++                retry_after=0,
++                window_seconds=int(window),
++            )
++
++    def reset(self) -> None:
++        """Forget every window and every per-user lock."""
++
++        with self._registry_lock:
++            self._windows.clear()
++            self._user_locks.clear()
+diff --git a/src/api/rate_limit/window.py b/src/api/rate_limit/window.py
+new file mode 100644
+index 0000000..c2d7768
+--- /dev/null
++++ b/src/api/rate_limit/window.py
+@@ -0,0 +1,81 @@
++"""The sliding-window primitive the whole limiter is built on.
++
++A :class:`SlidingWindow` is just an ascending list of the timestamps at
++which requests were *accepted*.  It is deliberately dumb and lock-free -
++:mod:`src.api.rate_limit.store` owns the locking and decides when to
++mutate one.
++
++The window truly slides.  A request accepted at time ``t`` still counts
++against a later check at ``now`` for exactly as long as::
++
++    t > now - window
++
++so a request landing exactly ``window`` seconds after an earlier one no
++longer sees that earlier one - the trailing edge is open, not inclusive.
++As older timestamps cross that edge they drop out one by one and their
++slots come back mid-window; the count therefore depends on the full
++recent history for that key, not on a single fixed-boundary reading.
++"""
++
++from __future__ import annotations
++
++import math
++from typing import List
++
++
++class SlidingWindow:
++    """An ascending log of accepted-request timestamps for one key."""
++
++    __slots__ = ("_stamps",)
++
++    def __init__(self) -> None:
++        self._stamps: List[float] = []
++
++    def prune(self, now: float, window: float) -> None:
++        """Drop every timestamp that has aged past ``now - window``.
++
++        The edge is exclusive: a timestamp equal to ``now - window`` is
++        already outside the window and is removed.
++        """
++
++        cutoff = now - window
++        stamps = self._stamps
++        # Timestamps are ascending, so find the first survivor and slice.
++        keep_from = 0
++        for stamp in stamps:
++            if stamp > cutoff:
++                break
++            keep_from += 1
++        if keep_from:
++            del stamps[:keep_from]
++
++    def count(self) -> int:
++        """Number of timestamps currently in the window (call :meth:`prune` first)."""
++
++        return len(self._stamps)
++
++    def oldest(self) -> float:
++        """The earliest timestamp still in the window.
++
++        Raises :class:`IndexError` when the window is empty, so callers
++        must check :meth:`count` first.
++        """
++
++        return self._stamps[0]
++
++    def add(self, now: float) -> None:
++        """Record one accepted request at ``now``."""
++
++        self._stamps.append(now)
++
++    def reset_after(self, now: float, window: float) -> int:
++        """Whole seconds until the oldest live timestamp ages out.
++
++        Rounded up, never below one.  Returns ``1`` for an empty window
++        (a slot is already free, but the contract still promises at least
++        one second).
++        """
++
++        if not self._stamps:
++            return 1
++        return max(1, int(math.ceil(self._stamps[0] + window - now)))
+diff --git a/src/auth/routes.py b/src/auth/routes.py
+index c6811c7..f48bfd1 100644
+--- a/src/auth/routes.py
++++ b/src/auth/routes.py
+@@ -3,6 +3,8 @@ from __future__ import annotations
+ from fastapi import APIRouter, Depends, HTTPException, status
+ from sqlalchemy.orm import Session
+ 
++from src.api.rate_limit import user_rate_limit
++
+ from .database import get_db
+ from .deps import get_auth_service, get_current_user
+ from .schemas import (
+@@ -21,6 +23,16 @@ from .services import AuthService
+ 
+ router = APIRouter(prefix="/auth", tags=["Authentication"])
+ 
++# The token-protected endpoints below are metered per user in three
++# groups: "read" (GET /me), "write" (PUT /me, POST /logout) and
++# "sensitive" (POST /change-password). Each group has its own sub-limit
++# and all three also draw on one per-user global ceiling. The
++# unauthenticated endpoints (register, login, refresh, forgot/reset
++# password) are deliberately left uncounted.
++_rl_read = user_rate_limit("read")
++_rl_write = user_rate_limit("write")
++_rl_sensitive = user_rate_limit("sensitive")
++
+ 
+ @router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
+ def register(payload: UserCreate, db: Session = Depends(get_db)) -> UserResponse:
+@@ -41,25 +53,25 @@ def refresh(payload: RefreshTokenRequest, db: Session = Depends(get_db)) -> Toke
+ 
+ 
+ @router.post("/logout")
+-def logout(payload: RefreshTokenRequest, current_user=Depends(get_current_user), db: Session = Depends(get_db)) -> MessageResponse:
++def logout(payload: RefreshTokenRequest, current_user=Depends(get_current_user), _rl=Depends(_rl_write), db: Session = Depends(get_db)) -> MessageResponse:
+     service = AuthService(db)
+     service.logout(user_id=str(current_user.id), token=payload.refresh_token)
+     return MessageResponse(message="Successfully logged out")
+ 
+ 
+ @router.get("/me", response_model=UserResponse)
+-def get_me(current_user=Depends(get_current_user)) -> UserResponse:
++def get_me(current_user=Depends(get_current_user), _rl=Depends(_rl_read)) -> UserResponse:
+     return UserResponse.model_validate(current_user)
+ 
+ 
+ @router.put("/me", response_model=UserResponse)
+-def update_me(payload: UserUpdate, current_user=Depends(get_current_user), db: Session = Depends(get_db)) -> UserResponse:
++def update_me(payload: UserUpdate, current_user=Depends(get_current_user), _rl=Depends(_rl_write), db: Session = Depends(get_db)) -> UserResponse:
+     service = AuthService(db)
+     return service.update_profile(str(current_user.id), payload)
+ 
+ 
+ @router.post("/change-password")
+-def change_password(payload: ChangePasswordRequest, current_user=Depends(get_current_user), db: Session = Depends(get_db)) -> MessageResponse:
++def change_password(payload: ChangePasswordRequest, current_user=Depends(get_current_user), _rl=Depends(_rl_sensitive), db: Session = Depends(get_db)) -> MessageResponse:
+     service = AuthService(db)
+     service.change_password(str(current_user.id), payload)
+     return MessageResponse(message="Password changed successfully")
+diff --git a/src/auth/security.py b/src/auth/security.py
+index e127bff..19ad0c8 100644
+--- a/src/auth/security.py
++++ b/src/auth/security.py
+@@ -4,8 +4,9 @@ import hashlib
+ from datetime import datetime, timedelta, timezone
+ from typing import Any
+ 
+-import jwt
+ from fastapi import HTTPException, status
++from jose import jwt
++from jose.exceptions import JWTError
+ from passlib.context import CryptContext
+ 
+ from .config import get_settings
+@@ -55,7 +56,7 @@ def create_password_reset_token(subject: str) -> str:
+ def decode_token(token: str) -> dict[str, Any]:
+     try:
+         payload = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
+-    except jwt.PyJWTError as exc:  # type: ignore[attr-defined]
++    except JWTError as exc:
+         raise HTTPException(
+             status_code=status.HTTP_401_UNAUTHORIZED,
+             detail="Invalid or expired token",
