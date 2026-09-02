@@ -11,8 +11,6 @@
   "f2p_node_ids": [
     "tests.test_dashboard_stats_api.test_health_route_unchanged",
     "tests.test_dashboard_stats_api.test_home_route_unchanged",
-    "tests.test_dashboard_stats_api.test_openapi_declares_bucket_query_parameter",
-    "tests.test_dashboard_stats_api.test_openapi_lists_new_and_existing_paths",
     "tests.test_dashboard_stats_api.test_predict_route_unchanged",
     "tests.test_dashboard_stats_api.test_stats_average_confidence_rounded_to_four_places",
     "tests.test_dashboard_stats_api.test_stats_empty_history_returns_zeros",

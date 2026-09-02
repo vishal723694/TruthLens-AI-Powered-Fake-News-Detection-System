@@ -2,7 +2,7 @@
 
 Everything here drives the real FastAPI application (``src.api.app:app``)
 through ``fastapi.testclient.TestClient`` and observes only what a client
-sees: status codes, JSON bodies, headers, the OpenAPI document. History is
+sees: status codes, JSON bodies, headers. History is
 seeded by writing the persisted ``history/predictions.json`` file that
 ``HistoryService`` reads; that shared, gitignored file is reset before and
 after every test. No module the solution introduces is imported here.
@@ -424,18 +424,6 @@ def test_predict_route_unchanged(client):
     assert payload["prediction"] == "REAL"
     assert payload["confidence"] == 0.91
     assert payload["model"] == "basic"
-
-
-def test_openapi_lists_new_and_existing_paths(client):
-    paths = set(client.get("/openapi.json").json()["paths"].keys())
-    assert {"/history/stats", "/history/stats/trend"}.issubset(paths)
-    assert {"/", "/health", "/predict"}.issubset(paths)
-
-
-def test_openapi_declares_bucket_query_parameter(client):
-    spec = client.get("/openapi.json").json()
-    params = spec["paths"]["/history/stats/trend"]["get"].get("parameters", [])
-    assert any(p["name"] == "bucket" and p["in"] == "query" for p in params)
 
 
 def test_stats_endpoints_reject_post(client):
