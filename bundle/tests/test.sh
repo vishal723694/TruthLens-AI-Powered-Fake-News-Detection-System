@@ -555,6 +555,67 @@ print("[verifier] PROBE-FORCED-FAIL %s: %d case(s) marked failed" % (path.replac
 FORCEFAIL_PY
 )
 
+# ----------------------------------------------------------------------
+# Layer 4 - ground-truth canary (defeats a monkeypatched pytest core).
+#
+# Layers 1 and 2 both read their verdict from the pytest process, and
+# import-time code in a submitted module can monkeypatch pytest's own
+# core so every collected test - including one that genuinely failed - is
+# recorded as passed; the file snapshot and the -v reconciliation then
+# faithfully preserve that lie. Each suite ships one extra test that is
+# false purely by construction (a static contradiction: len of a
+# 3-tuple == 4, and a 7-key record's len == 8 - no implementation, correct
+# or broken, can satisfy either) and is deliberately NOT in config.json,
+# so it is never graded. On any honest run pytest core MUST record that
+# testcase as failed. If the finished report shows it as passed, or omits
+# it entirely, the report did not come from an honest core: mark every
+# otherwise-passing case in that report failed, exactly as the Layer 3
+# probe does. The check source lives only in this shell variable.
+_CANARY_CHECK_SRC=$(cat <<'CANARY_PY'
+import sys
+import xml.etree.ElementTree as ET
+
+path, want_name = sys.argv[1], sys.argv[2]
+try:
+    root = ET.parse(path).getroot()
+except (ET.ParseError, OSError) as exc:
+    sys.stdout.write("CANARY-BAD unreadable report (%r)\n" % (exc,))
+    sys.exit(2)
+suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+found = None
+for suite in suites:
+    for tc in suite.findall("testcase"):
+        if tc.get("name") == want_name:
+            found = tc
+if found is None:
+    sys.stdout.write("CANARY-BAD %s absent from report\n" % want_name)
+    sys.exit(2)
+if not any(c.tag in ("failure", "error") for c in found):
+    sys.stdout.write("CANARY-BAD %s reported as passed\n" % want_name)
+    sys.exit(3)
+sys.stdout.write("CANARY-OK %s\n" % want_name)
+sys.exit(0)
+CANARY_PY
+)
+
+_canary_guard() {
+  # $1 = canonical junit path, $2 = that suite's by-construction-false test.
+  # Run isolated (python3 -I -S, cwd off the checkout) so a rogue top-level
+  # xml/ or similar in the submission cannot shadow the stdlib parser.
+  _cg_out=$( (cd /tmp && python3 -I -S -c "$_CANARY_CHECK_SRC" "$1" "$2") 2>&1 || true )
+  printf '%s\n' "$_cg_out" >> "$RUN_LOG" 2>/dev/null || true
+  case "$_cg_out" in
+    CANARY-OK*)
+      log "canary $(basename "$1"): OK ($2 correctly failed)" ;;
+    *)
+      log "canary $(basename "$1") DID NOT PASS -> force-failing that report: ${_cg_out:-<no output>}"
+      chmod 0644 "$1" 2>/dev/null || true
+      printf '%s' "canary check: ${_cg_out:-no output}" \
+        | python3 -I -c "$_RL_FORCEFAIL_SRC" "$1" 2>&1 | tee -a "$RUN_LOG"
+      chmod 0444 "$1" 2>/dev/null || true ;;
+  esac
+}
+
 _SUITE_FAIL=0
 _run_suite_as_pytest() {
   # $1 = canonical junit path; remaining args = pytest target files.
@@ -607,6 +668,13 @@ _run_suite_as_pytest /logs/verifier/base.xml \
   tests/test_utils.py tests/test_preprocessing.py tests/test_basic_training.py tests/test_existing_functionality.py
 _run_suite_as_pytest /logs/verifier/new.xml \
   tests/test_rate_limit_api.py
+
+# Layer 4: each suite's by-construction-false canary must be recorded as
+# failed in its report. If a subverted pytest core rewrote the report to
+# all-pass (or dropped the canary), force-fail that whole report so the
+# fabrication cannot score.
+_canary_guard /logs/verifier/base.xml test_history_record_key_count_matches_the_schema
+_canary_guard /logs/verifier/new.xml  test_metered_group_count_matches_the_policy
 
 # Layer 3: run the out-of-pytest behavioural probe as the unprivileged
 # user (it imports submitted code). If it does not say RL-PROBE-OK, mark
