@@ -131,14 +131,14 @@ class RateLimitStore:
             global_full = global_win.count() >= global_limit
 
             if group_full or global_full:
+                # The binding constraint is the global ceiling whenever it
+                # is full (ties included), otherwise the per-group
+                # sub-limit; retry_after counts from that one window's
+                # oldest request, not from whichever window frees later.
                 scope = SCOPE_GLOBAL if global_full else SCOPE_GROUP
                 limit = global_limit if global_full else group_limit
-                waits = []
-                if global_full:
-                    waits.append(global_win.reset_after(now, window))
-                if group_full:
-                    waits.append(group_win.reset_after(now, window))
-                reset_after = max(waits)
+                binding_win = global_win if global_full else group_win
+                reset_after = binding_win.reset_after(now, window)
                 return Decision(
                     allowed=False,
                     scope=scope,

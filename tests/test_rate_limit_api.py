@@ -329,6 +329,21 @@ def test_env_changes_the_window_length(clock, monkeypatch):
     check_rate_limit("solo", "read")
 
 
+def test_config_overrides_take_effect_per_request_without_a_reset(client, clock, monkeypatch):
+    # The window state is never cleared here: only the environment changes
+    # between requests, and each request must re-read it.
+    assert _statuses(client, "user-1", 3) == [200] * 3          # 3 of the POLICY's 5 reads
+    monkeypatch.setenv(READ_ENV, "3")                           # tighten mid-session
+    refused = _get_me(client, "user-1")
+    assert refused.status_code == 429                           # 3 already used, new cap is 3
+    assert refused.headers["X-RateLimit-Limit"] == "3"
+    monkeypatch.setenv(READ_ENV, "6")                           # loosen mid-session
+    allowed = _get_me(client, "user-1")
+    assert allowed.status_code == 200                           # 3 used < 6, still no reset
+    assert allowed.headers["X-RateLimit-Limit"] == "6"
+    assert allowed.headers["X-RateLimit-Remaining"] == "2"      # 6 - 4 recorded
+
+
 def test_env_lowers_the_global_ceiling(clock, monkeypatch):
     monkeypatch.setenv(GLOBAL_ENV, "3")
     reset_rate_limit_state()
@@ -522,6 +537,18 @@ def test_the_headers_report_the_ceiling_when_it_is_the_tighter_bound(client, clo
     assert response.headers["X-RateLimit-Remaining"] == "1"
 
 
+def test_headers_break_a_remaining_tie_toward_the_global_limit(client, clock):
+    # Spend four of the global ceiling's nine on the write group so that,
+    # after one read, read and global have the same headroom left (4); the
+    # tie must resolve to the global limit, not read's 5.
+    for _ in range(4):
+        check_rate_limit("user-1", "write")
+    response = _get_me(client, "user-1")
+    assert response.status_code == 200
+    assert response.headers["X-RateLimit-Limit"] == "9"
+    assert response.headers["X-RateLimit-Remaining"] == "4"
+
+
 def test_successful_put_me_carries_write_group_headers(client, clock):
     response = _put_me(client, "user-1")
     assert response.status_code == 200
@@ -590,6 +617,36 @@ def test_retry_after_shrinks_as_the_window_drains(client, clock):
     assert body["retry_after"] == 5
 
 
+def test_retry_after_ceil_rounds_a_fractional_remaining_window(client, clock):
+    _statuses(client, "user-1", 5)               # read window fills at t=5000.0
+    clock.t = 5000.0 + 12.6                       # 17.4 s until the oldest ages out
+    response = _get_me(client, "user-1")
+    assert response.status_code == 429
+    assert response.json()["retry_after"] == 18  # ceil(17.4); round or floor give 17
+    assert response.headers["Retry-After"] == "18"
+    assert response.headers["X-RateLimit-Reset"] == "18"
+
+
+def test_simultaneously_full_windows_report_the_global_window_for_retry(client, clock):
+    # Global oldest at t=5000 (four writes); the read window then fills
+    # five seconds later, so both windows are full at once but with
+    # different oldest entries. The tie makes global the binding limit, so
+    # retry_after must count from the global window (25), not the read one.
+    for _ in range(4):
+        check_rate_limit("user-1", "write")
+    clock.t = 5000.0 + 5
+    assert _statuses(client, "user-1", 5) == [200] * 5
+    response = _get_me(client, "user-1")
+    assert response.status_code == 429
+    body = response.json()
+    assert body["scope"] == "global"
+    assert body["retry_after"] == 25
+    assert response.headers["X-RateLimit-Limit"] == "9"
+    assert response.headers["X-RateLimit-Remaining"] == "0"
+    assert response.headers["Retry-After"] == "25"
+    assert response.headers["X-RateLimit-Reset"] == "25"
+
+
 def test_a_global_refusal_reports_scope_global_over_http(client, clock):
     # Two sensitive hits primed through the public hook (a real change-
     # password would need the bcrypt backend); the rest over HTTP.
@@ -614,11 +671,32 @@ def test_a_change_password_refusal_carries_headers(client, clock):
     assert response.headers["X-RateLimit-Remaining"] == "0"
 
 
+RATELIMIT_HEADERS = ("X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset")
+
+
 def test_public_routes_never_carry_the_ratelimit_headers(client, clock):
     for path in ("/", "/health"):
         response = client.get(path)
         assert response.status_code == 200
-        assert "X-RateLimit-Limit" not in response.headers
+        for header in RATELIMIT_HEADERS:
+            assert header not in response.headers
+
+
+def test_no_unmetered_route_carries_any_ratelimit_header(client, clock):
+    responses = [
+        client.get("/"),
+        client.get("/health"),
+        client.post("/predict", json={"text": "example", "model": "basic"}),
+        client.post("/auth/login", json={"email": "ghost@example.com", "password": "x"}),
+        client.post("/auth/refresh", json={"refresh_token": "nope"}),
+        client.post("/auth/forgot-password", json={"email": "who@example.com"}),
+        client.post("/auth/reset-password", json={"token": "nope", "new_password": "irrelevant123"}),
+        client.post("/auth/register", json={"email": "z@x.com", "username": "z",
+                                            "full_name": "Z", "password": "short"}),
+    ]
+    for response in responses:
+        for header in RATELIMIT_HEADERS:
+            assert header not in response.headers
 
 
 def test_an_unauthenticated_request_is_401_and_costs_nothing(client, clock):
@@ -658,11 +736,13 @@ def test_token_free_auth_endpoints_are_never_rate_limited(client, clock):
         ).status_code == 401
         forgot = client.post("/auth/forgot-password", json={"email": "who@example.com"})
         assert forgot.status_code == 200
-        assert "X-RateLimit-Limit" not in forgot.headers
-        assert "X-RateLimit-Limit" not in client.post(
+        reset = client.post(
             "/auth/reset-password",
             json={"token": "nope", "new_password": "irrelevant123"},
-        ).headers
+        )
+        for header in RATELIMIT_HEADERS:
+            assert header not in forgot.headers
+            assert header not in reset.headers
         assert client.post(
             "/auth/register",
             json={"email": "n%d@x.com" % index, "username": "n%d" % index,
