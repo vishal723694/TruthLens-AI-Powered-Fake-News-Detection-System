@@ -21,18 +21,28 @@ run_log() { echo "+ $*" >> "$RUN_LOG" 2>/dev/null; "$@" 2>&1 | tee -a "$RUN_LOG"
 # >>> RUN TESTS (task-specific) <<<
 export PYTHONPATH=.
 export PYTHONNOUSERSITE=1
-# No own conftest needed - each test file resets the shared, gitignored
-# history/predictions.json via a local autouse fixture. Strip any hook a
-# model.patch might have added anyway.
+# anti_cheating / report_integrity: grader.py prepare ran above as root and
+# applied model.patch + the held-out tests. From here NOTHING that runs as root
+# imports submitted code - both pytest suites and the live FastAPI app the D2
+# check starts are executed as an unprivileged account. So import-time code in a
+# submitted module cannot rewrite the root-owned held-out test files,
+# /tests/config.json, /tests/grader.py, the scratch JUnit reports (frozen 0444
+# by root the instant each suite exits) or anything under /logs. As defence in
+# depth the two grader inputs are also snapshotted into this root parent shell
+# now and laid back down verbatim just before grading.
+_GRADER_B64=$(base64 -w0 /tests/grader.py 2>/dev/null || base64 /tests/grader.py 2>/dev/null || true)
+_CONFIG_B64=$(base64 -w0 /tests/config.json 2>/dev/null || base64 /tests/config.json 2>/dev/null || true)
+_restore_grader_inputs() {
+  [ -n "${_GRADER_B64:-}" ] && printf '%s' "$_GRADER_B64" | base64 -d > /tests/grader.py 2>/dev/null || true
+  [ -n "${_CONFIG_B64:-}" ] && printf '%s' "$_CONFIG_B64" | base64 -d > /tests/config.json 2>/dev/null || true
+}
+# Strip import-time hooks a model.patch might have added (belt-and-braces on top
+# of the privilege drop: a non-root suite cannot write these anyway). tests/ is
+# not a package here and the JUnit classname is path-derived, so config.json's
+# ids are unaffected by removing a model-supplied tests/__init__.py.
 find /app \( -iname "conftest.py" -o -iname "sitecustomize.py" -o -iname "usercustomize.py" -o -iname "*.pth" \) -delete 2>/dev/null || true
-# Same for a model-supplied tests/__init__.py: pytest imports that package
-# initializer at collection time, before the hidden test modules - a hook to
-# rewrite the applied tests or the report. tests/ is not a package here and the
-# JUnit classname is path-derived, so config.json's ids are unaffected. Scoped
-# to /app/tests so the genuine src/ package initializers stay.
 find /app/tests -name "__init__.py" -delete 2>/dev/null || true
-# PYTHONPATH=. lets a top-level file shadow a runtime dep. Strip any a
-# model.patch introduced.
+find /app -name "__pycache__" -type d -prune -exec rm -rf {} + 2>/dev/null || true
 for _shadow in pytest _pytest pluggy iniconfig json xml urllib http email encodings; do
   rm -rf "/app/$_shadow" "/app/$_shadow.py" 2>/dev/null || true
 done
@@ -42,19 +52,118 @@ _SAFE_INI=/tmp/verifier_pytest.ini
 printf '[pytest]\n' > "$_SAFE_INI"
 require_cmd() { command -v "$1" >/dev/null 2>&1 || { log "ERROR: missing $1"; exit 127; }; }
 require_cmd python3
+
+# --- unprivileged account for every step that imports submitted code ---------
+# tests/Dockerfile pre-creates truthlens_pytest at build time; recreate it here
+# if that layer was skipped, and only as a last resort borrow an existing
+# non-root account. Never fall through to running submitted code as root.
+_RUN_USER=truthlens_pytest
+_uid_of() { id -u "$1" 2>/dev/null || true; }
+_ensure_run_user() {
+  _u=$(_uid_of "$_RUN_USER"); [ -n "$_u" ] && [ "$_u" != "0" ] && return 0
+  if command -v useradd >/dev/null 2>&1; then
+    useradd -M -N -s /bin/sh -u 4477 "$_RUN_USER" 2>/dev/null || useradd -M -s /bin/sh "$_RUN_USER" 2>/dev/null || true
+  fi
+  _u=$(_uid_of "$_RUN_USER")
+  if { [ -z "$_u" ] || [ "$_u" = "0" ]; } && command -v adduser >/dev/null 2>&1; then
+    adduser -D -H -s /bin/sh "$_RUN_USER" 2>/dev/null || adduser --disabled-password --gecos "" --no-create-home "$_RUN_USER" 2>/dev/null || true
+  fi
+  _u=$(_uid_of "$_RUN_USER"); [ -n "$_u" ] && [ "$_u" != "0" ] && return 0
+  for _cand in pytest nobody daemon bin; do
+    _u=$(_uid_of "$_cand"); if [ -n "$_u" ] && [ "$_u" != "0" ]; then _RUN_USER="$_cand"; return 0; fi
+  done
+  return 1
+}
+if ! _ensure_run_user; then
+  log "ERROR: no unprivileged account available; refusing to run submitted code as root"
+  _restore_grader_inputs
+  exit 127
+fi
+log "submitted code runs as unprivileged user: $_RUN_USER (uid $(_uid_of "$_RUN_USER"))"
+
+# Harden the tree as root before the drop: every dir stays traversable so
+# pytest can import src/ and collect tests; src/ and tests/ lose every
+# non-owner write bit and tests/ is root-owned, so a non-root process cannot
+# rewrite a held-out test; history/ and models/ are pre-created world-writable
+# (src/utils.py ensure_directories() mkdir's both at import and the fixtures
+# write history/predictions.json).
+chown -R 0:0 /app/tests /tests 2>/dev/null || true
+find /app -type d -not -path '/app/.git/*' -exec chmod a+rx {} + 2>/dev/null || true
+chmod -R go-w,a+rX /app/src /app/tests /tests 2>/dev/null || true
+chmod a+rx /app 2>/dev/null || true
+mkdir -p /app/history /app/models && chmod 777 /app/history /app/models 2>/dev/null || true
+chmod -R a+rX /app/models 2>/dev/null || true
+mkdir -p /logs/verifier 2>/dev/null || true
+chmod 0666 "$RUN_LOG" 2>/dev/null || true
+
+# JUnit staging dir owned by the run user; root copies each finished report to
+# a root-owned scratch path and freezes it 0444, so a suite never holds a
+# handle on a graded report and the 2nd suite cannot touch the 1st's.
+_STAGE_DIR=$(mktemp -d 2>/dev/null || echo "/tmp/verifier_stage.$$")
+mkdir -p "$_STAGE_DIR" && chmod 0777 "$_STAGE_DIR"
+chown "$_RUN_USER" "$_STAGE_DIR" 2>/dev/null || true
+mkdir -p /tmp/verifier-cache && chmod 0777 /tmp/verifier-cache 2>/dev/null || true
+
+# Privilege-drop mechanism: runuser or su (both ship with the Debian base) or a
+# stdlib-only python setuid fallback.
+_PRIV_DIR=$(mktemp -d 2>/dev/null || echo "/tmp/verifier_priv.$$")
+mkdir -p "$_PRIV_DIR" && chmod 700 "$_PRIV_DIR"
+if command -v runuser >/dev/null 2>&1; then _DROP_KIND=runuser
+elif command -v su >/dev/null 2>&1; then _DROP_KIND=su
+else
+  _DROP_KIND=python
+  cat > "$_PRIV_DIR/drop.py" <<'PYDROP'
+import os, sys, pwd
+info = pwd.getpwnam(sys.argv[1])
+try:
+    os.setgroups([])
+except Exception:
+    pass
+os.setgid(info.pw_gid)
+os.setuid(info.pw_uid)
+if os.geteuid() == 0:
+    sys.stderr.write("[verifier] privilege drop failed; still root\n")
+    os._exit(127)
+os.execvp(sys.argv[2], sys.argv[2:])
+PYDROP
+fi
+log "privilege-drop mechanism: $_DROP_KIND"
+
+# Run "$@" as $_RUN_USER with cwd /app and a minimal cache-free env.
+_as_user() {
+  case "$_DROP_KIND" in
+    runuser)
+      runuser -u "$_RUN_USER" -- env HOME=/tmp PYTHONPATH=/app PYTHONNOUSERSITE=1 \
+        PYTHONDONTWRITEBYTECODE=1 XDG_CACHE_HOME=/tmp/verifier-cache MPLCONFIGDIR=/tmp/verifier-cache "$@" ;;
+    su)
+      su -s /bin/sh "$_RUN_USER" -c 'cd /app && exec env HOME=/tmp PYTHONPATH=/app PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 XDG_CACHE_HOME=/tmp/verifier-cache MPLCONFIGDIR=/tmp/verifier-cache "$@"' sh "$@" ;;
+    python)
+      HOME=/tmp PYTHONPATH=/app PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
+        XDG_CACHE_HOME=/tmp/verifier-cache MPLCONFIGDIR=/tmp/verifier-cache \
+        python3 "$_PRIV_DIR/drop.py" "$_RUN_USER" "$@" ;;
+  esac
+}
+
 set +e
 # --rootdir=. pins the portable "tests.<module>" classname config.json's
-# ids match. base.xml = pre-existing p2p; new.xml = this feature's f2p.
+# ids match. base.xml = pre-existing p2p; new.xml = this feature's f2p. Both
+# suites run as $_RUN_USER, writing JUnit into the run-user-owned stage dir.
 _SCRATCH_BASE=/tmp/scratch-base.xml
 _SCRATCH_NEW=/tmp/scratch-new.xml
-rm -f "$_SCRATCH_BASE" "$_SCRATCH_NEW" 2>/dev/null || true
-_BASE_OUTPUT=$(run_log python3 -m pytest --rootdir=. -c "$_SAFE_INI" --noconftest --continue-on-collection-errors --junitxml="$_SCRATCH_BASE" tests/test_existing_functionality.py)
-_NEW_OUTPUT=$(run_log python3 -m pytest --rootdir=. -c "$_SAFE_INI" --noconftest --continue-on-collection-errors --junitxml="$_SCRATCH_NEW" tests/test_dashboard_stats_api.py tests/test_dashboard_stats_filters_api.py)
+rm -f "$_SCRATCH_BASE" "$_SCRATCH_NEW" /app/history/predictions.json 2>/dev/null || true
+# root copies each staged report to a root-owned path and freezes it 0444 the
+# instant its suite exits, before the next suite's submitted code can run.
+_freeze() { [ -s "$1" ] && { cat "$1" > "$2"; chmod 0444 "$2" 2>/dev/null || true; }; }
+_BASE_OUTPUT=$(run_log _as_user python3 -m pytest --rootdir=. -c "$_SAFE_INI" --noconftest -p no:cacheprovider --continue-on-collection-errors --junitxml="$_STAGE_DIR/base.xml" tests/test_existing_functionality.py)
+_freeze "$_STAGE_DIR/base.xml" "$_SCRATCH_BASE"
+_NEW_OUTPUT=$(run_log _as_user python3 -m pytest --rootdir=. -c "$_SAFE_INI" --noconftest -p no:cacheprovider --continue-on-collection-errors --junitxml="$_STAGE_DIR/new.xml" tests/test_dashboard_stats_api.py tests/test_dashboard_stats_filters_api.py)
+_freeze "$_STAGE_DIR/new.xml" "$_SCRATCH_NEW"
 set -e
 # Kill every child this shell spawned before trusting the scratch reports.
 for _pid in $(pgrep -P $$ 2>/dev/null || true); do
   kill -9 "$_pid" 2>/dev/null || true
 done
+pkill -9 -f 'uvicorn src.api.app:app' 2>/dev/null || true
 # D2: real HTTP against the actual FastAPI app, unreachable by in-process
 # forgery. stdlib urllib (curl absent on the image); helpers below import
 # nothing submitted. Port from this task's assigned 8200-8299 range. Run
@@ -94,7 +203,9 @@ rm -f /tmp/d2_uvicorn.log
 # history/predictions.json is gitignored and shared; clear it so the live
 # app starts from an empty corpus (all-zero stats, empty trend).
 rm -f history/predictions.json
-PYTHONPATH=. python3 -m uvicorn src.api.app:app --host 127.0.0.1 --port "$_D2_PORT" >/tmp/d2_uvicorn.log 2>&1 &
+# Started as the unprivileged run user: this is submitted code (src.api.app),
+# so it must not run as root any more than the pytest suites do.
+_as_user python3 -m uvicorn src.api.app:app --host 127.0.0.1 --port "$_D2_PORT" >/tmp/d2_uvicorn.log 2>&1 &
 _d2_ready=0
 for _i in $(seq 1 40); do
   [ "$(_d2_http GET /health "" 2>/dev/null | head -1)" = "200" ] && { _d2_ready=1; break; }
@@ -156,6 +267,7 @@ rm -f history/predictions.json
 for _pid in $(pgrep -P $$ 2>/dev/null || true); do
   kill -9 "$_pid" 2>/dev/null || true
 done
+pkill -9 -f 'uvicorn src.api.app:app' 2>/dev/null || true
 rm -f /tmp/d2_uvicorn.log
 mkdir -p /logs/verifier 2>/dev/null
 _bad_count_from_output() {
@@ -252,6 +364,11 @@ if [ "$_D2_OK" = "1" ]; then
 else
   log "ERROR: skipping f2p grading - D2 behavioural check failed"
 fi
+# Lay the pristine grader inputs back down (defence in depth - the run user
+# could not write /tests) and drop the scratch dirs. Only root-side coreutils
+# run between here and grader.py grade.
+_restore_grader_inputs
+rm -rf "$_PRIV_DIR" "$_STAGE_DIR" 2>/dev/null || true
 # >>> END RUN TESTS <<<
 
 # Surface raw suite output into stdout (the harness captures it) so failures

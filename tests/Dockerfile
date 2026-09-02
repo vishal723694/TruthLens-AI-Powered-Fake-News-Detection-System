@@ -29,6 +29,18 @@ RUN command -v python3 >/dev/null 2>&1 || \
 # uvicorn against it; both use packages the base image already ships. Nothing
 # to pip install here.
 
+# tests/test.sh runs both pytest suites and the D2 uvicorn app as an
+# unprivileged account, never as root, so import-time code in a submitted
+# module cannot rewrite a not-yet-collected held-out test file, a finished
+# JUnit report, /tests/config.json or /tests/grader.py (none of which the
+# account can write). Pre-create the account here so the drop is ready
+# immediately; test.sh also creates it at runtime if this layer is skipped or
+# the image is not rebuilt, so this step is best-effort and must not fail the
+# build.
+RUN (command -v useradd >/dev/null 2>&1 && useradd -M -N -s /bin/sh -u 4477 truthlens_pytest) \
+ || (command -v adduser >/dev/null 2>&1 && adduser -D -H -s /bin/sh truthlens_pytest) \
+ || echo "note: could not pre-create truthlens_pytest; test.sh will create it at runtime"
+
 COPY test.sh /tests/test.sh
 COPY test.patch /tests/test.patch
 COPY grader.py /tests/grader.py
