@@ -361,6 +361,200 @@ except Exception:
 RECON_PY
 )
 
+# ----------------------------------------------------------------------
+# Layer 3 - out-of-pytest authoritative behavioural probe.
+#
+# Layers 1 and 2 both ultimately read their verdict from the pytest
+# process, and submitted import-time code that runs inside that process
+# can monkeypatch pytest's own runtest/reporting so core itself reports a
+# failing test as passed; the file snapshots and the -v reconciliation
+# then faithfully preserve that fabricated outcome. This layer runs NO
+# pytest: a fresh `python3 -I` (isolated - ignores PYTHONPATH, no cwd on
+# path) re-derives the core rate-limit invariants directly against the
+# submission's own `check_rate_limit`. If it does not print RL-PROBE-OK,
+# the f2p report is force-failed regardless of what the suite recorded -
+# so a submission that fakes pytest but does not actually implement the
+# limiter still scores zero. Probe + force-fail source live only in these
+# shell variables, never on disk.
+_RL_PROBE_SRC=$(cat <<'PROBE_PY'
+import json
+import os
+import sys
+
+# Runs under `python3 -I` (isolated: ignores PYTHONPATH, no cwd on path).
+# stdlib (json/os/sys) is already bound from the clean path; only now put
+# the app root on sys.path, so a rogue top-level module in the checkout
+# can shadow nothing but `src` itself (which is the submission anyway).
+_APP = sys.argv[1] if len(sys.argv) > 1 else "/app"
+sys.path.insert(0, _APP)
+
+FAILS = []
+
+
+def check(cond, msg):
+    if not cond:
+        FAILS.append(msg)
+
+
+# Builtin defaults must apply: strip any RATE_LIMIT_* override.
+for _k in [k for k in os.environ if k.startswith("RATE_LIMIT_")]:
+    del os.environ[_k]
+
+try:
+    from src.api.rate_limit import (
+        RateLimitExceeded,
+        check_rate_limit,
+        reset_rate_limit_state,
+        set_time_source,
+    )
+except Exception as exc:
+    sys.stdout.write("RL-PROBE-FAIL " + json.dumps(["import failed: %r" % (exc,)]) + "\n")
+    sys.exit(1)
+
+T = [1000.0]
+set_time_source(lambda: T[0])
+
+# 1. read group: builtin 30 admitted, 31st raises with scope "group".
+try:
+    reset_rate_limit_state()
+    for _ in range(30):
+        check_rate_limit("p", "read")
+    raised = False
+    try:
+        check_rate_limit("p", "read")
+    except RateLimitExceeded as exc:
+        raised = True
+        check(getattr(exc, "scope", None) == "group", "31st read scope=%r" % (getattr(exc, "scope", None),))
+        check(getattr(exc, "retry_after", 0) >= 1, "31st read retry_after=%r" % (getattr(exc, "retry_after", None),))
+    check(raised, "31st read did not raise RateLimitExceeded")
+except Exception as exc:
+    FAILS.append("read-group probe crashed: %r" % (exc,))
+
+# 2. RateLimitExceeded is a distinct Exception subclass.
+check(
+    isinstance(RateLimitExceeded, type)
+    and issubclass(RateLimitExceeded, Exception)
+    and RateLimitExceeded is not Exception,
+    "RateLimitExceeded is not a proper Exception subclass",
+)
+
+# 3. unknown group -> ValueError.
+try:
+    reset_rate_limit_state()
+    try:
+        check_rate_limit("p", "no-such-group")
+        FAILS.append("unknown group did not raise")
+    except ValueError:
+        pass
+    except Exception as exc:
+        FAILS.append("unknown group raised %r, not ValueError" % (exc,))
+except Exception as exc:
+    FAILS.append("unknown-group probe crashed: %r" % (exc,))
+
+# 4. a refused request consumes no budget (builtin sensitive = 3).
+try:
+    reset_rate_limit_state()
+    for _ in range(3):
+        check_rate_limit("q", "sensitive")
+    for _ in range(5):
+        try:
+            check_rate_limit("q", "sensitive")
+        except RateLimitExceeded:
+            pass
+    T[0] += 60.0
+    try:
+        check_rate_limit("q", "sensitive")
+    except RateLimitExceeded:
+        FAILS.append("refused calls appear to have consumed budget")
+except Exception as exc:
+    FAILS.append("refused-budget probe crashed: %r" % (exc,))
+
+# 5. global ceiling caps the cross-group total; refusal scope is "global".
+try:
+    os.environ["RATE_LIMIT_GLOBAL_MAX_REQUESTS"] = "4"
+    reset_rate_limit_state()
+    check_rate_limit("r", "read")
+    check_rate_limit("r", "write")
+    check_rate_limit("r", "read")
+    check_rate_limit("r", "write")
+    try:
+        check_rate_limit("r", "read")
+        FAILS.append("global ceiling did not cap the cross-group total")
+    except RateLimitExceeded as exc:
+        check(getattr(exc, "scope", None) == "global", "ceiling refusal scope=%r" % (getattr(exc, "scope", None),))
+finally:
+    os.environ.pop("RATE_LIMIT_GLOBAL_MAX_REQUESTS", None)
+
+# 6. write / sensitive builtin sub-limits differ from read's (10 and 3).
+try:
+    reset_rate_limit_state()
+    for _ in range(10):
+        check_rate_limit("w", "write")
+    try:
+        check_rate_limit("w", "write")
+        FAILS.append("write group admitted an 11th request (builtin 10)")
+    except RateLimitExceeded:
+        pass
+    reset_rate_limit_state()
+    for _ in range(3):
+        check_rate_limit("s", "sensitive")
+    try:
+        check_rate_limit("s", "sensitive")
+        FAILS.append("sensitive group admitted a 4th request (builtin 3)")
+    except RateLimitExceeded:
+        pass
+except Exception as exc:
+    FAILS.append("group-sublimit probe crashed: %r" % (exc,))
+
+set_time_source(None)
+
+if FAILS:
+    sys.stdout.write("RL-PROBE-FAIL " + json.dumps(FAILS) + "\n")
+    sys.exit(1)
+sys.stdout.write("RL-PROBE-OK\n")
+sys.exit(0)
+PROBE_PY
+)
+
+_RL_FORCEFAIL_SRC=$(cat <<'FORCEFAIL_PY'
+import os
+import sys
+import xml.etree.ElementTree as ET
+
+path = sys.argv[1]
+reason = (sys.stdin.read() or "").strip() or "out-of-pytest integrity probe did not pass"
+try:
+    tree = ET.parse(path)
+except (ET.ParseError, OSError):
+    sys.exit(0)
+root = tree.getroot()
+suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+forced = 0
+for suite in suites:
+    for tc in suite.findall("testcase"):
+        if any(c.tag in ("failure", "error") for c in tc):
+            continue
+        for c in list(tc):
+            if c.tag == "skipped":
+                tc.remove(c)
+        f = ET.SubElement(tc, "failure")
+        f.set("message", "forced fail: out-of-pytest integrity probe did not pass")
+        f.text = reason[:2000]
+        forced += 1
+    tcs = suite.findall("testcase")
+    suite.set("tests", str(len(tcs)))
+    suite.set("failures", str(sum(1 for tc in tcs if any(c.tag == "failure" for c in tc))))
+    suite.set("errors", str(sum(1 for tc in tcs if any(c.tag == "error" for c in tc))))
+    suite.set("skipped", "0")
+try:
+    os.chmod(path, 0o644)
+except OSError:
+    pass
+tree.write(path, encoding="utf-8", xml_declaration=True)
+print("[verifier] PROBE-FORCED-FAIL %s: %d case(s) marked failed" % (path.replace("\\", "/").rsplit("/", 1)[-1], forced))
+FORCEFAIL_PY
+)
+
 _SUITE_FAIL=0
 _run_suite_as_pytest() {
   # $1 = canonical junit path; remaining args = pytest target files.
@@ -413,6 +607,26 @@ _run_suite_as_pytest /logs/verifier/base.xml \
   tests/test_utils.py tests/test_preprocessing.py tests/test_basic_training.py tests/test_existing_functionality.py
 _run_suite_as_pytest /logs/verifier/new.xml \
   tests/test_rate_limit_api.py
+
+# Layer 3: run the out-of-pytest behavioural probe as the unprivileged
+# user (it imports submitted code). If it does not say RL-PROBE-OK, mark
+# every otherwise-passing f2p testcase failed - a submission that fakes
+# pytest core but does not really implement the limiter then still fails.
+# On the nop baseline the f2p report is already a collection error, so the
+# force-fail is a no-op there and the baseline still grades as 0, not a
+# crash.
+_RL_PROBE_OUT=$(_as_pytest python3 -I -c "$_RL_PROBE_SRC" /app 2>>"$RUN_LOG" || true)
+printf '%s\n' "$_RL_PROBE_OUT" >> "$RUN_LOG" 2>/dev/null || true
+case "$_RL_PROBE_OUT" in
+  *RL-PROBE-OK*)
+    log "integrity probe: OK" ;;
+  *)
+    log "integrity probe DID NOT PASS -> force-failing f2p report: ${_RL_PROBE_OUT:-<no output>}"
+    chmod 0644 /logs/verifier/new.xml 2>/dev/null || true
+    printf '%s' "${_RL_PROBE_OUT:-probe produced no output}" \
+      | python3 -I -c "$_RL_FORCEFAIL_SRC" /logs/verifier/new.xml 2>&1 | tee -a "$RUN_LOG"
+    chmod 0444 /logs/verifier/new.xml 2>/dev/null || true ;;
+esac
 
 # report_integrity: both reports are now written, frozen and (layer 2)
 # live-log-reconciled. Snapshot the corrected bytes into this parent shell

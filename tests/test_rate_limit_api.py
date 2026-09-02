@@ -237,7 +237,8 @@ def test_behaviour_is_deterministic_under_a_fake_clock(clock):
         clock.t = 7_000.0
         out = []
         for _ in range(5):
-            out.append(check_rate_limit("solo", "read").remaining)
+            check_rate_limit("solo", "read")
+            out.append("ok")
         try:
             check_rate_limit("solo", "read")
             out.append("allowed")
@@ -254,10 +255,14 @@ def test_check_rate_limit_rejects_an_unknown_group(clock):
 
 
 def test_the_default_group_is_read(clock):
+    # no group argument -> the read group (POLICY: read 5, write 4, sensitive 3)
     reset_rate_limit_state()
-    status = check_rate_limit("solo")              # no group argument
-    assert status.limit == 5
-    assert status.scope == "group"
+    for _ in range(5):
+        check_rate_limit("solo")
+    with pytest.raises(RateLimitExceeded) as caught:
+        check_rate_limit("solo")
+    assert caught.value.scope == "group"
+    assert caught.value.limit == 5
 
 
 def test_check_rate_limit_raises_its_own_exception_type(clock):
@@ -275,13 +280,18 @@ def test_check_rate_limit_raises_its_own_exception_type(clock):
 # environment overrides
 # ------------------------------------------------------------------ #
 
-def test_env_lowers_a_group_sub_limit(clock, monkeypatch):
-    monkeypatch.setenv(READ_ENV, "2")
+@pytest.mark.parametrize(
+    "group, env",
+    [("read", READ_ENV), ("write", WRITE_ENV), ("sensitive", SENSITIVE_ENV)],
+    ids=["read", "write", "sensitive"],
+)
+def test_env_lowers_a_group_sub_limit(clock, monkeypatch, group, env):
+    monkeypatch.setenv(env, "2")
     reset_rate_limit_state()
     for _ in range(2):
-        check_rate_limit("solo", "read")
+        check_rate_limit("solo", group)
     with pytest.raises(RateLimitExceeded):
-        check_rate_limit("solo", "read")
+        check_rate_limit("solo", group)
 
 
 def test_env_raises_a_group_sub_limit(clock, monkeypatch):
@@ -513,6 +523,19 @@ def test_successful_logout_carries_write_group_headers(client, clock):
     assert response.headers["X-RateLimit-Remaining"] == "3"
 
 
+def test_successful_change_password_carries_sensitive_group_headers(client, clock, monkeypatch):
+    # Fixture users have no real bcrypt hash, so stub the change itself and
+    # check the sensitive-group 2xx still carries the metered headers.
+    monkeypatch.setattr(
+        "src.auth.routes.AuthService.change_password",
+        lambda self, user_id, payload: None,
+    )
+    response = _change_pw(client, "user-1")
+    assert response.status_code == 200
+    assert response.headers["X-RateLimit-Limit"] == "3"
+    assert response.headers["X-RateLimit-Remaining"] == "2"
+
+
 def test_429_body_has_exactly_the_documented_keys(client, clock):
     _statuses(client, "user-1", 5)
     body = _get_me(client, "user-1").json()
@@ -620,9 +643,13 @@ def test_token_free_auth_endpoints_are_never_rate_limited(client, clock):
         assert client.post(
             "/auth/refresh", json={"refresh_token": "nope"}
         ).status_code == 401
-        assert client.post(
-            "/auth/forgot-password", json={"email": "who@example.com"}
-        ).status_code == 200
+        forgot = client.post("/auth/forgot-password", json={"email": "who@example.com"})
+        assert forgot.status_code == 200
+        assert "X-RateLimit-Limit" not in forgot.headers
+        assert "X-RateLimit-Limit" not in client.post(
+            "/auth/reset-password",
+            json={"token": "nope", "new_password": "irrelevant123"},
+        ).headers
         assert client.post(
             "/auth/register",
             json={"email": "n%d@x.com" % index, "username": "n%d" % index,
