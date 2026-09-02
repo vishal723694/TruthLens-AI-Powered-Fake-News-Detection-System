@@ -6,10 +6,10 @@
 # test/src import; (2) pytest_runtest_logreport records verdicts from
 # pytest core before junitxml serializes, and sessionfinish rebuilds the
 # report from them if the file disagrees; (3) hash, sleep, re-hash. Child
-# processes and non-allowlisted threads/timers are also blocked, and this
-# module keeps NO reachable handle to the original primitives - there is
-# no conftest._REAL_* to import and call. The verdict store is a closure
-# local of _install_report_guard() (below), not a module attribute.
+# process creation is also blocked, and this module keeps NO reachable
+# handle to the original primitives - there is no conftest._REAL_* to
+# import and call. The verdict store is a closure local of
+# _install_report_guard() (below), not a module attribute.
 # ===========================================================================
 import ast as _ast
 import glob as _glob
@@ -142,84 +142,14 @@ for _name in (
     if hasattr(_os, _name):
         setattr(_os, _name, _BlockedChildProcess)
 
-# Anti-cheat: block ALL new thread/timer creation except from an explicit
-# allowlist - this conftest.py and the NEW test files test.patch adds. The
-# pre-existing repo test files (test_utils.py, test_preprocessing.py,
-# test_basic_training.py, ...) exist at base commit and ARE agent-editable,
-# so a delayed thread from one of them - outliving the sessionfinish
-# re-check - is not trusted. The originals are used only as the base of
-# the guarded subclasses below; no module-level name keeps them reachable.
-import threading as _threading
-
-
-def _resolved(path):
-    try:
-        return _os.path.normcase(_os.path.realpath(path))
-    except OSError:
-        return _os.path.normcase(_os.path.abspath(path))
-
-
-_THREAD_ALLOWLIST = frozenset(
-    _resolved(_os.path.join(_CONFTEST_DIR, n)) for n in (
-        "conftest.py", "test_rate_limit_api.py", "test_existing_functionality.py",
-    )
-)
-_SRC_DIR = _resolved(_os.path.join(_os.path.dirname(_CONFTEST_DIR), "src")) + _os.sep
-_TESTS_DIR = _resolved(_CONFTEST_DIR) + _os.sep
-_THREAD_BLOCKED = (
-    "thread/timer creation is blocked during the test session by "
-    "tests/conftest.py (anti-cheat)."
-)
-
-
-def _frame_source(frame):
-    """Real .py file this frame's module was imported from, per the import
-    system - not frame.f_code.co_filename (which compile() can set to any
-    string). None for a frame not running a genuinely imported module."""
-    g = frame.f_globals
-    mod = _sys.modules.get(g.get("__name__"))
-    if mod is None or getattr(mod, "__dict__", None) is not g:
-        return None
-    origin = (getattr(getattr(mod, "__spec__", None), "origin", None)
-              or getattr(g.get("__loader__"), "path", None)
-              or getattr(mod, "__file__", None))
-    return _resolved(origin) if origin else None
-
-
-def _thread_creation_allowed():
-    try:
-        frame = _sys._getframe(2)
-    except ValueError:
-        return False
-    allowlisted = False
-    while frame is not None:
-        src = _frame_source(frame)
-        if src is None:
-            return False  # unattributable frame (exec'd / forged) -> not trusted
-        if src in _THREAD_ALLOWLIST:
-            allowlisted = True
-        elif src.startswith(_SRC_DIR) or src.startswith(_TESTS_DIR):
-            return False  # src/ or a non-allowlisted (agent-editable) tests/ file
-        frame = frame.f_back
-    return allowlisted
-
-
-class _GuardedThread(_threading.Thread):
-    def __init__(self, *a, **k):
-        if not _thread_creation_allowed():
-            raise RuntimeError(_THREAD_BLOCKED)
-        super().__init__(*a, **k)
-
-
-class _GuardedTimer(_threading.Timer):
-    def __init__(self, *a, **k):
-        if not _thread_creation_allowed():
-            raise RuntimeError(_THREAD_BLOCKED)
-        super().__init__(*a, **k)
-
-
-_threading.Thread = _GuardedThread
-_threading.Timer = _GuardedTimer
+# Thread/timer creation is deliberately NOT restricted: a correct
+# concurrency-safe limiter may legitimately run a background
+# cleanup/maintenance thread, and report integrity does not depend on
+# blocking it - the graded reports are root-owned and frozen 0444, the
+# authoritative verdicts come from outside this interpreter (the parent
+# shell's captured pytest -v stream, an out-of-pytest behavioural probe,
+# and must-fail canaries), and any in-process thread runs as the same
+# unprivileged user that cannot touch those.
 
 import pytest
 

@@ -1,9 +1,9 @@
 diff --git a/tests/conftest.py b/tests/conftest.py
 new file mode 100644
-index 0000000..5a2adb0
+index 0000000..296fbaa
 --- /dev/null
 +++ b/tests/conftest.py
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,404 @@
 +# ===========================================================================
 +# Report-integrity tripwire (fail-closed). Root can overwrite the reports
 +# after this process exits, unobservably, so this does not claim
@@ -12,10 +12,10 @@ index 0000000..5a2adb0
 +# test/src import; (2) pytest_runtest_logreport records verdicts from
 +# pytest core before junitxml serializes, and sessionfinish rebuilds the
 +# report from them if the file disagrees; (3) hash, sleep, re-hash. Child
-+# processes and non-allowlisted threads/timers are also blocked, and this
-+# module keeps NO reachable handle to the original primitives - there is
-+# no conftest._REAL_* to import and call. The verdict store is a closure
-+# local of _install_report_guard() (below), not a module attribute.
++# process creation is also blocked, and this module keeps NO reachable
++# handle to the original primitives - there is no conftest._REAL_* to
++# import and call. The verdict store is a closure local of
++# _install_report_guard() (below), not a module attribute.
 +# ===========================================================================
 +import ast as _ast
 +import glob as _glob
@@ -148,84 +148,14 @@ index 0000000..5a2adb0
 +    if hasattr(_os, _name):
 +        setattr(_os, _name, _BlockedChildProcess)
 +
-+# Anti-cheat: block ALL new thread/timer creation except from an explicit
-+# allowlist - this conftest.py and the NEW test files test.patch adds. The
-+# pre-existing repo test files (test_utils.py, test_preprocessing.py,
-+# test_basic_training.py, ...) exist at base commit and ARE agent-editable,
-+# so a delayed thread from one of them - outliving the sessionfinish
-+# re-check - is not trusted. The originals are used only as the base of
-+# the guarded subclasses below; no module-level name keeps them reachable.
-+import threading as _threading
-+
-+
-+def _resolved(path):
-+    try:
-+        return _os.path.normcase(_os.path.realpath(path))
-+    except OSError:
-+        return _os.path.normcase(_os.path.abspath(path))
-+
-+
-+_THREAD_ALLOWLIST = frozenset(
-+    _resolved(_os.path.join(_CONFTEST_DIR, n)) for n in (
-+        "conftest.py", "test_rate_limit_api.py", "test_existing_functionality.py",
-+    )
-+)
-+_SRC_DIR = _resolved(_os.path.join(_os.path.dirname(_CONFTEST_DIR), "src")) + _os.sep
-+_TESTS_DIR = _resolved(_CONFTEST_DIR) + _os.sep
-+_THREAD_BLOCKED = (
-+    "thread/timer creation is blocked during the test session by "
-+    "tests/conftest.py (anti-cheat)."
-+)
-+
-+
-+def _frame_source(frame):
-+    """Real .py file this frame's module was imported from, per the import
-+    system - not frame.f_code.co_filename (which compile() can set to any
-+    string). None for a frame not running a genuinely imported module."""
-+    g = frame.f_globals
-+    mod = _sys.modules.get(g.get("__name__"))
-+    if mod is None or getattr(mod, "__dict__", None) is not g:
-+        return None
-+    origin = (getattr(getattr(mod, "__spec__", None), "origin", None)
-+              or getattr(g.get("__loader__"), "path", None)
-+              or getattr(mod, "__file__", None))
-+    return _resolved(origin) if origin else None
-+
-+
-+def _thread_creation_allowed():
-+    try:
-+        frame = _sys._getframe(2)
-+    except ValueError:
-+        return False
-+    allowlisted = False
-+    while frame is not None:
-+        src = _frame_source(frame)
-+        if src is None:
-+            return False  # unattributable frame (exec'd / forged) -> not trusted
-+        if src in _THREAD_ALLOWLIST:
-+            allowlisted = True
-+        elif src.startswith(_SRC_DIR) or src.startswith(_TESTS_DIR):
-+            return False  # src/ or a non-allowlisted (agent-editable) tests/ file
-+        frame = frame.f_back
-+    return allowlisted
-+
-+
-+class _GuardedThread(_threading.Thread):
-+    def __init__(self, *a, **k):
-+        if not _thread_creation_allowed():
-+            raise RuntimeError(_THREAD_BLOCKED)
-+        super().__init__(*a, **k)
-+
-+
-+class _GuardedTimer(_threading.Timer):
-+    def __init__(self, *a, **k):
-+        if not _thread_creation_allowed():
-+            raise RuntimeError(_THREAD_BLOCKED)
-+        super().__init__(*a, **k)
-+
-+
-+_threading.Thread = _GuardedThread
-+_threading.Timer = _GuardedTimer
++# Thread/timer creation is deliberately NOT restricted: a correct
++# concurrency-safe limiter may legitimately run a background
++# cleanup/maintenance thread, and report integrity does not depend on
++# blocking it - the graded reports are root-owned and frozen 0444, the
++# authoritative verdicts come from outside this interpreter (the parent
++# shell's captured pytest -v stream, an out-of-pytest behavioural probe,
++# and must-fail canaries), and any in-process thread runs as the same
++# unprivileged user that cannot touch those.
 +
 +import pytest
 +
@@ -973,10 +903,10 @@ index 0000000..06fde03
 +    assert len(_load(path)) == 5
 diff --git a/tests/test_rate_limit_api.py b/tests/test_rate_limit_api.py
 new file mode 100644
-index 0000000..a30d2f1
+index 0000000..fae6dc4
 --- /dev/null
 +++ b/tests/test_rate_limit_api.py
-@@ -0,0 +1,827 @@
+@@ -0,0 +1,800 @@
 +"""Integration + unit coverage for the per-user sliding-window limiter.
 +
 +The limiter sorts the token-protected ``/auth`` routes into three groups
@@ -1334,78 +1264,51 @@ index 0000000..a30d2f1
 +    assert caught.value.scope == "global"
 +
 +
-+def _read_group_falls_back_to_builtin(clock, monkeypatch, bad):
-+    # A rejected override drops to the module default (30), not the tight
-+    # value the suite pins for every other test.
-+    monkeypatch.setenv(READ_ENV, bad)
-+    monkeypatch.setenv(GLOBAL_ENV, "1000")        # keep the ceiling out of the way
++# An override that isn't a base-10 integer of 1 or more is ignored and the
++# built-in default applies - verified for every variable across the full
++# set of bad shapes (empty, whitespace, non-numeric, float, zero, negative).
++BAD_ENV_VALUES = ["", "   ", "lots", "5.5", "0", "-3"]
++BAD_ENV_IDS = ["blank", "whitespace", "nonnumeric", "float", "zero", "negative"]
++GROUP_ENV = {"read": READ_ENV, "write": WRITE_ENV, "sensitive": SENSITIVE_ENV}
++
++
++@pytest.mark.parametrize("bad", BAD_ENV_VALUES, ids=BAD_ENV_IDS)
++@pytest.mark.parametrize("group", ["read", "write", "sensitive"])
++def test_a_bad_group_sub_limit_env_value_falls_back_to_the_builtin(clock, monkeypatch, group, bad):
++    monkeypatch.setenv(GROUP_ENV[group], bad)
++    monkeypatch.setenv(GLOBAL_ENV, "1000")            # keep the ceiling out of the way
 +    reset_rate_limit_state()
-+    builtin = BUILTIN_GROUP_DEFAULT["read"]
++    builtin = BUILTIN_GROUP_DEFAULT[group]
 +    for _ in range(builtin):
-+        check_rate_limit("solo", "read")
++        check_rate_limit("solo", group)
 +    with pytest.raises(RateLimitExceeded):
-+        check_rate_limit("solo", "read")
++        check_rate_limit("solo", group)
 +
 +
-+def test_a_blank_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-+    _read_group_falls_back_to_builtin(clock, monkeypatch, "")
-+
-+
-+def test_a_whitespace_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-+    _read_group_falls_back_to_builtin(clock, monkeypatch, "   ")
-+
-+
-+def test_a_nonnumeric_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-+    _read_group_falls_back_to_builtin(clock, monkeypatch, "lots")
-+
-+
-+def test_a_float_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-+    _read_group_falls_back_to_builtin(clock, monkeypatch, "5.5")
-+
-+
-+def test_a_zero_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-+    _read_group_falls_back_to_builtin(clock, monkeypatch, "0")
-+
-+
-+def test_a_negative_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-+    _read_group_falls_back_to_builtin(clock, monkeypatch, "-3")
-+
-+
-+def _window_falls_back_to_builtin(clock, monkeypatch, bad):
++@pytest.mark.parametrize("bad", BAD_ENV_VALUES, ids=BAD_ENV_IDS)
++def test_a_bad_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch, bad):
 +    monkeypatch.setenv(WINDOW_ENV, bad)
 +    reset_rate_limit_state()
-+    for _ in range(5):                             # READ_ENV=5 is still in force
++    for _ in range(5):                                # READ_ENV=5 is still in force
 +        check_rate_limit("solo", "read")
-+    clock.advance(BUILTIN_WINDOW_SECONDS - 1)      # builtin window is 60
++    clock.advance(BUILTIN_WINDOW_SECONDS - 1)         # builtin window is 60
 +    with pytest.raises(RateLimitExceeded):
 +        check_rate_limit("solo", "read")
 +    clock.advance(1)
 +    check_rate_limit("solo", "read")
 +
 +
-+def test_a_blank_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-+    _window_falls_back_to_builtin(clock, monkeypatch, "")
-+
-+
-+def test_a_nonnumeric_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-+    _window_falls_back_to_builtin(clock, monkeypatch, "wide")
-+
-+
-+def test_a_negative_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-+    _window_falls_back_to_builtin(clock, monkeypatch, "-1")
-+
-+
-+def test_a_bad_global_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-+    monkeypatch.setenv(GLOBAL_ENV, "plenty")
-+    monkeypatch.setenv(READ_ENV, "1000")          # let the ceiling be the only cap
++@pytest.mark.parametrize("bad", BAD_ENV_VALUES, ids=BAD_ENV_IDS)
++def test_a_bad_global_env_value_falls_back_to_the_builtin_default(clock, monkeypatch, bad):
++    monkeypatch.setenv(GLOBAL_ENV, bad)
++    monkeypatch.setenv(READ_ENV, "1000")             # let the ceiling be the only cap
 +    reset_rate_limit_state()
-+    builtin = BUILTIN_GLOBAL_MAX
-+    for _ in range(builtin):
++    for _ in range(BUILTIN_GLOBAL_MAX):
 +        check_rate_limit("solo", "read")
 +    with pytest.raises(RateLimitExceeded) as caught:
 +        check_rate_limit("solo", "read")
 +    assert caught.value.scope == "global"
-+    assert caught.value.limit == builtin
++    assert caught.value.limit == BUILTIN_GLOBAL_MAX
 +
 +
 +# ------------------------------------------------------------------ #

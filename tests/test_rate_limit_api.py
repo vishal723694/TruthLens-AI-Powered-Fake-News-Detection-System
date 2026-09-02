@@ -355,78 +355,51 @@ def test_env_lowers_the_global_ceiling(clock, monkeypatch):
     assert caught.value.scope == "global"
 
 
-def _read_group_falls_back_to_builtin(clock, monkeypatch, bad):
-    # A rejected override drops to the module default (30), not the tight
-    # value the suite pins for every other test.
-    monkeypatch.setenv(READ_ENV, bad)
-    monkeypatch.setenv(GLOBAL_ENV, "1000")        # keep the ceiling out of the way
+# An override that isn't a base-10 integer of 1 or more is ignored and the
+# built-in default applies - verified for every variable across the full
+# set of bad shapes (empty, whitespace, non-numeric, float, zero, negative).
+BAD_ENV_VALUES = ["", "   ", "lots", "5.5", "0", "-3"]
+BAD_ENV_IDS = ["blank", "whitespace", "nonnumeric", "float", "zero", "negative"]
+GROUP_ENV = {"read": READ_ENV, "write": WRITE_ENV, "sensitive": SENSITIVE_ENV}
+
+
+@pytest.mark.parametrize("bad", BAD_ENV_VALUES, ids=BAD_ENV_IDS)
+@pytest.mark.parametrize("group", ["read", "write", "sensitive"])
+def test_a_bad_group_sub_limit_env_value_falls_back_to_the_builtin(clock, monkeypatch, group, bad):
+    monkeypatch.setenv(GROUP_ENV[group], bad)
+    monkeypatch.setenv(GLOBAL_ENV, "1000")            # keep the ceiling out of the way
     reset_rate_limit_state()
-    builtin = BUILTIN_GROUP_DEFAULT["read"]
+    builtin = BUILTIN_GROUP_DEFAULT[group]
     for _ in range(builtin):
-        check_rate_limit("solo", "read")
+        check_rate_limit("solo", group)
     with pytest.raises(RateLimitExceeded):
-        check_rate_limit("solo", "read")
+        check_rate_limit("solo", group)
 
 
-def test_a_blank_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-    _read_group_falls_back_to_builtin(clock, monkeypatch, "")
-
-
-def test_a_whitespace_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-    _read_group_falls_back_to_builtin(clock, monkeypatch, "   ")
-
-
-def test_a_nonnumeric_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-    _read_group_falls_back_to_builtin(clock, monkeypatch, "lots")
-
-
-def test_a_float_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-    _read_group_falls_back_to_builtin(clock, monkeypatch, "5.5")
-
-
-def test_a_zero_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-    _read_group_falls_back_to_builtin(clock, monkeypatch, "0")
-
-
-def test_a_negative_group_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-    _read_group_falls_back_to_builtin(clock, monkeypatch, "-3")
-
-
-def _window_falls_back_to_builtin(clock, monkeypatch, bad):
+@pytest.mark.parametrize("bad", BAD_ENV_VALUES, ids=BAD_ENV_IDS)
+def test_a_bad_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch, bad):
     monkeypatch.setenv(WINDOW_ENV, bad)
     reset_rate_limit_state()
-    for _ in range(5):                             # READ_ENV=5 is still in force
+    for _ in range(5):                                # READ_ENV=5 is still in force
         check_rate_limit("solo", "read")
-    clock.advance(BUILTIN_WINDOW_SECONDS - 1)      # builtin window is 60
+    clock.advance(BUILTIN_WINDOW_SECONDS - 1)         # builtin window is 60
     with pytest.raises(RateLimitExceeded):
         check_rate_limit("solo", "read")
     clock.advance(1)
     check_rate_limit("solo", "read")
 
 
-def test_a_blank_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-    _window_falls_back_to_builtin(clock, monkeypatch, "")
-
-
-def test_a_nonnumeric_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-    _window_falls_back_to_builtin(clock, monkeypatch, "wide")
-
-
-def test_a_negative_window_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-    _window_falls_back_to_builtin(clock, monkeypatch, "-1")
-
-
-def test_a_bad_global_env_value_falls_back_to_the_builtin_default(clock, monkeypatch):
-    monkeypatch.setenv(GLOBAL_ENV, "plenty")
-    monkeypatch.setenv(READ_ENV, "1000")          # let the ceiling be the only cap
+@pytest.mark.parametrize("bad", BAD_ENV_VALUES, ids=BAD_ENV_IDS)
+def test_a_bad_global_env_value_falls_back_to_the_builtin_default(clock, monkeypatch, bad):
+    monkeypatch.setenv(GLOBAL_ENV, bad)
+    monkeypatch.setenv(READ_ENV, "1000")             # let the ceiling be the only cap
     reset_rate_limit_state()
-    builtin = BUILTIN_GLOBAL_MAX
-    for _ in range(builtin):
+    for _ in range(BUILTIN_GLOBAL_MAX):
         check_rate_limit("solo", "read")
     with pytest.raises(RateLimitExceeded) as caught:
         check_rate_limit("solo", "read")
     assert caught.value.scope == "global"
-    assert caught.value.limit == builtin
+    assert caught.value.limit == BUILTIN_GLOBAL_MAX
 
 
 # ------------------------------------------------------------------ #
