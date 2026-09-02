@@ -1,8 +1,8 @@
-The `/auth` endpoints have no rate limiting. Add a per-user limiter in `src/api/rate_limit`, keyed to the token subject. There is no single shared counter.
+The `/auth` endpoints have no rate limiting. Add a per-user limiter in `src/api/rate_limit`, keyed to the token subject. Not one shared counter.
 
 Meter the token-protected routes in three groups: `read` is `GET /auth/me`; `write` is `PUT /auth/me` and `POST /auth/logout`; `sensitive` is `POST /auth/change-password`. Defaults: 30, 10 and 3 per group per 60-second sliding window. Each accepted request also counts against one per-user global ceiling, default 40. Refuse when either that group's window or the global window is full. The other `/auth` endpoints (register, login, refresh, forgot/reset-password) and public routes are never metered or given those headers; a missing or bad token is an uncounted 401.
 
-It slides: each check prunes the user's timestamp log to the last `window` seconds, so one exactly `window` old drops out. A refused request consumes neither budget. Per-user state must be concurrency-safe - concurrent requests must not over-admit.
+It slides: each check prunes the user's timestamps older than `window` seconds, so one exactly `window` old drops out. A refused request consumes neither budget. Per-user state must be concurrency-safe - concurrent requests must not over-admit.
 
 `RATE_LIMIT_WINDOW_SECONDS`, `RATE_LIMIT_GLOBAL_MAX_REQUESTS`, `RATE_LIMIT_READ_MAX_REQUESTS`, `RATE_LIMIT_WRITE_MAX_REQUESTS` and `RATE_LIMIT_SENSITIVE_MAX_REQUESTS` override the matching number, re-read per request; a value that isn't a whole number of 1 or more is ignored.
 
