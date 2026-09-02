@@ -209,6 +209,158 @@ _as_pytest() {
   esac
 }
 
+# ----------------------------------------------------------------------
+# Report integrity is defended in two independent layers.
+#
+#  Layer 1 - in-process (tests/conftest.py). AST-derived expected node
+#  set, pytest-core verdicts vs the junitxml file, hash / sleep / re-hash,
+#  plus the atexit, child-process and thread guards. Real defence in
+#  depth, but its ground truth is a Python closure local of the pytest
+#  process, and a closure cell is reflectively writable from inside that
+#  process (func.__closure__[i].cell_contents = x - no variable name
+#  needed). So import-time submitted code can, in principle, still forge
+#  it. This is acknowledged, not claimed watertight.
+#
+#  Layer 2 - out-of-process, authoritative (below). pytest's own -v
+#  verdict stream is captured into a parent-shell variable. Nothing in
+#  the pytest process - root or not, closure or not - can reach it: it is
+#  not a filesystem object, just shell state, and submitted code cannot
+#  fork/spawn to escape into this shell (conftest + the reap below).
+#  Once the graded pytest has fully exited, a fresh isolated python3
+#  reconciles every JUnit report against that stream and rewrites any
+#  testcase whose recorded verdict disagrees with what -v printed, or
+#  that -v saw but the report omits. This is the final word; layer 1
+#  stays as a cheap earlier line of defence that costs nothing.
+#
+# The reconciler source lives only in this shell variable - never on
+# disk - so submitted code cannot rewrite it to run attacker code as
+# root either.
+_RL_RECON_SRC=$(cat <<'RECON_PY'
+import sys, re, os
+import xml.etree.ElementTree as ET
+
+# One pytest -v progress line: "<path>::<nodeid> <STATUS> ...". Anchored at
+# the start only, so an interleaved stderr fragment glued onto the end
+# cannot mask the verdict; <nodeid> is non-greedy and stops at the first
+# real STATUS token.
+_LINE = re.compile(
+    r'^(?P<file>\S+\.py)::(?P<rest>.+?)[ \t]+'
+    r'(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b')
+_VERDICT = {"PASSED": "pass", "XPASS": "pass", "FAILED": "fail",
+            "ERROR": "fail", "SKIPPED": "skip", "XFAIL": "skip"}
+_RANK = {"pass": 0, "skip": 1, "fail": 2}   # worse-wins if an id repeats
+
+
+def _split_nodeid(filepart, rest):
+    mod = filepart[:-3] if filepart.endswith(".py") else filepart
+    mod = mod.replace("\\", "/").replace("/", ".")
+    if "::" in rest:
+        cls, _, method = rest.rpartition("::")
+        return mod + "." + cls.replace("::", "."), method
+    return mod, rest
+
+
+def _cur(tc):
+    tags = {c.tag for c in tc}
+    if "failure" in tags or "error" in tags:
+        return "fail"
+    if "skipped" in tags:
+        return "skip"
+    return "pass"
+
+
+def _set(tc, verdict):
+    for c in list(tc):
+        if c.tag in ("failure", "error", "skipped"):
+            tc.remove(c)
+    if verdict == "fail":
+        e = ET.SubElement(tc, "failure")
+        e.set("message", "livelog-reconcile: pytest -v reported failure; JUnit report disagreed")
+        e.text = "reconciled from the in-shell pytest -v verdict stream"
+    elif verdict == "skip":
+        ET.SubElement(tc, "skipped")
+
+
+def main():
+    xml_path = sys.argv[1]
+    live = {}
+    for raw in sys.stdin.read().splitlines():
+        m = _LINE.match(raw)
+        if not m:
+            continue
+        key = _split_nodeid(m.group("file"), m.group("rest").rstrip())
+        v = _VERDICT[m.group("status")]
+        if key not in live or _RANK[v] > _RANK[live[key]]:
+            live[key] = v
+    if not live:
+        return                       # nothing observed (e.g. a collection error)
+
+    try:
+        tree = ET.parse(xml_path)
+    except (ET.ParseError, OSError):
+        return
+    root = tree.getroot()
+    suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+    if not suites:
+        return
+    cases = {}
+    for s in suites:
+        for tc in s.findall("testcase"):
+            cases.setdefault((tc.get("classname", ""), tc.get("name", "")), tc)
+
+    changes = []
+    for key, v in sorted(live.items()):
+        tc = cases.get(key)
+        if tc is not None:
+            old = _cur(tc)
+            if old != v:
+                _set(tc, v)
+                changes.append((key, old, v))
+        else:
+            tc = ET.SubElement(suites[0], "testcase")
+            tc.set("classname", key[0])
+            tc.set("name", key[1])
+            tc.set("time", "0.000")
+            _set(tc, v)
+            changes.append((key, "<absent>", v))
+    if not changes:
+        return                       # clean run -> silent, file untouched
+
+    for s in suites:
+        tcs = s.findall("testcase")
+        nf = ns = ne = 0
+        for tc in tcs:
+            tg = {c.tag for c in tc}
+            if "error" in tg:
+                ne += 1
+            elif "failure" in tg:
+                nf += 1
+            elif "skipped" in tg:
+                ns += 1
+        s.set("tests", str(len(tcs)))
+        s.set("failures", str(nf))
+        s.set("skipped", str(ns))
+        s.set("errors", str(ne))
+
+    try:
+        os.chmod(xml_path, 0o644)
+    except OSError:
+        pass
+    tree.write(xml_path, encoding="utf-8", xml_declaration=True)
+    base = xml_path.replace("\\", "/").rsplit("/", 1)[-1]
+    shown = "; ".join("%s.%s %s->%s" % (k[0], k[1], o, n) for k, o, n in changes[:12])
+    if len(changes) > 12:
+        shown += " (+%d more)" % (len(changes) - 12)
+    print("[verifier] LIVELOG-RECONCILE %s: %d case(s) corrected: %s" % (base, len(changes), shown))
+
+
+try:
+    main()
+except Exception:
+    pass                             # a reconciler bug must never crash the run
+RECON_PY
+)
+
 _SUITE_FAIL=0
 _run_suite_as_pytest() {
   # $1 = canonical junit path; remaining args = pytest target files.
@@ -217,11 +369,31 @@ _run_suite_as_pytest() {
   rm -f "$_stage" "$_jx" 2>/dev/null || true
   _restore_heldout_tests                 # belt-and-braces: pristine held-out files
   chmod -R a-w tests 2>/dev/null || true
-  run_log _as_pytest python3 -m pytest -o addopts= -p no:cacheprovider \
-    --continue-on-collection-errors --junitxml="$_stage" "$@"
+
+  # Layer 2 ground truth: capture pytest's -v verdict stream straight into
+  # this parent-shell variable. It is never written to a path, so submitted
+  # code cannot find it by mtime and rewrite it. stdout only - conftest's
+  # own stderr diagnostics go to $RUN_LOG, keeping the captured stream
+  # clean. The command-substitution pipe is anonymous: no /tmp entry, and
+  # /proc/<pytest-pid>/fd/1 is just pytest's own stdout, not a handle a
+  # different process could redirect input into.
+  echo "+ _as_pytest python3 -m pytest -v --junitxml=$_stage $*" >> "$RUN_LOG" 2>/dev/null || true
+  _RL_LIVE=$(_as_pytest python3 -m pytest -v -o addopts= -p no:cacheprovider \
+    --continue-on-collection-errors --junitxml="$_stage" "$@" 2>>"$RUN_LOG")
   _rc=$?
+  printf '%s\n' "$_RL_LIVE" >> "$RUN_LOG" 2>/dev/null || true
+  _RL_VERDICTS=$(printf '%s\n' "$_RL_LIVE" | grep -E '::' 2>/dev/null \
+    | grep -E ' (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)([ )]|$)' 2>/dev/null || true)
+
   if [ -s "$_stage" ]; then
     cat "$_stage" > "$_jx"
+    # Layer 2 reconciliation: a fresh, isolated python3 - started only now
+    # that the graded pytest has fully exited, so nothing submitted is
+    # running - corrects the JUnit file against the in-memory -v verdicts.
+    # It prints a LIVELOG-RECONCILE line only when it actually changes a
+    # case, so clean nop/oracle runs stay silent.
+    printf '%s\n' "$_RL_VERDICTS" \
+      | python3 -I -c "$_RL_RECON_SRC" "$_jx" 2>&1 | tee -a "$RUN_LOG"
     chmod 0444 "$_jx" 2>/dev/null || true
     log "suite $(basename "$_jx"): $(wc -c < "$_jx" 2>/dev/null) byte report, pytest rc=$_rc"
   else
@@ -242,6 +414,15 @@ _run_suite_as_pytest /logs/verifier/base.xml \
 _run_suite_as_pytest /logs/verifier/new.xml \
   tests/test_rate_limit_api.py
 
+# report_integrity: both reports are now written, frozen and (layer 2)
+# live-log-reconciled. Snapshot the corrected bytes into this parent shell
+# too - exactly as grader.py / config.json are snapshotted above - and lay
+# them back down as the final step before grading. Nothing submitted runs
+# between here and the grade call (only root-side coreutils), so this is
+# belt-and-braces on top of the out-of-process reconciliation.
+_BASEXML_B64=$(base64 -w0 /logs/verifier/base.xml 2>/dev/null || base64 /logs/verifier/base.xml 2>/dev/null || true)
+_NEWXML_B64=$(base64 -w0 /logs/verifier/new.xml 2>/dev/null || base64 /logs/verifier/new.xml 2>/dev/null || true)
+
 # Reap anything a submitted module left running (child creation is already
 # blocked by tests/conftest.py - this is belt-and-braces).
 for _pid in $(pgrep -P $$ 2>/dev/null || true); do kill -9 "$_pid" 2>/dev/null || true; done
@@ -259,6 +440,16 @@ if [ "${_SUITE_FAIL:-0}" != "0" ]; then
   log "ERROR: a suite wrote no report; aborting before grade so the log is diagnostic"
   exit 1
 fi
+
+# Lay the snapshotted (already layer-2-reconciled) reports back down as the
+# last pre-grade step. Only root-side coreutils have run since the snapshot.
+for _pair in "base.xml:${_BASEXML_B64:-}" "new.xml:${_NEWXML_B64:-}"; do
+  _name=${_pair%%:*}; _b64=${_pair#*:}
+  [ -n "$_b64" ] || continue
+  chmod 0644 "/logs/verifier/$_name" 2>/dev/null || true
+  printf '%s' "$_b64" | base64 -d > "/logs/verifier/$_name" 2>/dev/null || true
+  chmod 0444 "/logs/verifier/$_name" 2>/dev/null || true
+done
 # >>> END RUN TESTS <<<
 
 # Surface raw suite output into stdout (the harness captures it) so failures
