@@ -7,11 +7,10 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from src.auth.database import Base
-from src.auth.models import User, RefreshToken, PasswordResetToken
-from src.auth.config import get_settings
+from truthlens.auth.config import get_settings
+from truthlens.auth.database import Base
 
 config = context.config
 if config.config_file_name is not None:

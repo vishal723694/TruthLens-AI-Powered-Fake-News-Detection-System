@@ -1,31 +1,28 @@
 #!/usr/bin/env bash
-# setup.sh — TruthLens v2 environment bootstrap
-set -e
+# Bootstrap a local TruthLens development environment.
+set -euo pipefail
 
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "🔍  TruthLens v2 — Setup"
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+[ -d .venv ] || python3 -m venv .venv
+# shellcheck disable=SC1091
+source .venv/bin/activate
 
-[ ! -d venv ] && python3 -m venv venv
-source venv/bin/activate
+python -m pip install --upgrade pip -q
+python -m pip install -e ".[api,ui,nlp,dev]" -q
 
-pip install --upgrade pip -q
-pip install -r requirements.txt -q
-
-python3 - <<'EOF'
+python - <<'PY'
 import nltk
-for pkg in ['stopwords','wordnet','punkt','omw-1.4']:
+for pkg in ("stopwords", "punkt"):
     nltk.download(pkg, quiet=True)
 print("NLTK assets ready.")
-EOF
+PY
 
-mkdir -p data/raw data/processed models/roberta_model
+python -m truthlens.ml.training
 
-echo ""
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "✅  Setup complete!"
-echo ""
-echo "  1. Place Fake.csv + True.csv in  data/raw/"
-echo "  2. python src/train_basic.py"
-echo "  3. streamlit run app/streamlit_app.py"
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+cat <<'MSG'
+
+Setup complete.
+  Train on real data:  python -m truthlens.ml.training --data data/news.csv
+  Run the UI:          streamlit run streamlit_app.py
+  Run the API:         uvicorn truthlens.api.app:app --reload
+  Run the tests:       pytest
+MSG

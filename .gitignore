@@ -18,7 +18,7 @@ venv/
 .streamlit/
 
 # Model files
-models/
+/models/
 
 # History
 history/
@@ -26,3 +26,12 @@ history/
 # OS Files
 .DS_Store
 Thumbs.db
+
+# Build / tooling
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+*.db
