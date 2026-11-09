@@ -1,4 +1,6 @@
-from verification.verification_pipeline import VerificationPipeline
+import pytest
+
+from truthlens.verification.verification_pipeline import VerificationPipeline
 
 
 def test_verification_pipeline_returns_structured_result():
@@ -21,8 +23,5 @@ def test_verification_pipeline_returns_structured_result():
 def test_verification_pipeline_rejects_empty_input():
     pipeline = VerificationPipeline()
 
-    try:
+    with pytest.raises(ValueError):
         pipeline.verify("   ")
-        assert False, "Expected ValueError for empty article text"
-    except ValueError:
-        pass

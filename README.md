@@ -80,101 +80,75 @@ TruthLens is a full-stack fake news detection system that classifies news articl
 ## 📂 Project Structure
 
 ```
-fake-news-detector/
-│
-├── data/
-│   ├── raw/                    # Fake.csv, True.csv (download from Kaggle)
-│   ├── processed/              # Cleaned, merged dataset
-│   └── prediction_history.json # Saved prediction log
-│
-├── models/
-│   ├── basic_model.pkl         # Trained Logistic Regression
-│   ├── tfidf_vectorizer.pkl    # Fitted TF-IDF vectorizer
-│   ├── basic_metrics.json      # LR evaluation metrics
-│   ├── bert_metrics.json       # BERT evaluation metrics
-│   └── bert_model/             # Fine-tuned BERT weights
-│
-├── notebooks/
-│   └── eda.ipynb               # Exploratory Data Analysis
-│
-├── src/
-│   ├── utils.py                # Shared helpers, I/O, logging
-│   ├── data_preprocessing.py  # Text cleaning, train/test split
-│   ├── feature_engineering.py # TF-IDF vectorization
-│   ├── train_basic.py          # LR training pipeline
-│   ├── train_bert.py           # BERT fine-tuning pipeline
-│   ├── evaluate.py             # Metrics, plots, comparison
-│   └── explainability.py       # LIME explanations
-│
-├── app/
-│   └── streamlit_app.py        # Main Streamlit UI
-│
-├── requirements.txt
-└── README.md
+TruthLens/
+├── src/truthlens/            # Installable Python package
+│   ├── config.py             # Paths (env-overridable) and app constants
+│   ├── labels.py             # FAKE / REAL labels and UI colors
+│   ├── validation.py         # User input checks
+│   ├── ml/
+│   │   ├── preprocessing.py  # Text cleaning
+│   │   ├── training.py       # TF-IDF + LR training CLI
+│   │   ├── predictor.py      # Inference wrapper
+│   │   ├── explainability.py # Coefficient and LIME explanations
+│   │   ├── evaluation.py     # Stored metrics and comparison table
+│   │   └── model_store.py    # Loading and saving artifacts
+│   ├── news/                 # Article parsing, URL and source credibility
+│   ├── verification/         # Claim extraction and verdict pipeline
+│   ├── enterprise/           # Sentiment, bias, reporting, storage
+│   ├── services/             # History, translation, export
+│   ├── api/                  # FastAPI app (/predict, /health)
+│   └── auth/                 # JWT auth: models, repositories, routes
+├── streamlit_app.py          # Streamlit UI entry point
+├── alembic/                  # Database migrations for auth
+├── tests/                    # pytest suite
+├── docs/
+├── pyproject.toml            # Package metadata, ruff and pytest config
+└── requirements.txt          # Runtime deps for Streamlit Cloud
 ```
+
+Trained models are written to `models/` (ignored by git). Override it with `TRUTHLENS_MODELS_DIR`.
 
 ---
 
 ## ⚙️ Setup Instructions
 
-### 1. Clone the repository
+```bash
+git clone https://github.com/vishal723694/TruthLens-AI-Powered-Fake-News-Detection-System.git
+cd TruthLens-AI-Powered-Fake-News-Detection-System
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[api,ui,nlp,dev]"
+```
+
+Or run `./setup.sh`, which does the same and trains the starter model.
+
+### Train the model
+
+The built-in sample is tiny and only makes the app runnable. For real predictions, train on the
+[Kaggle Fake and Real News dataset](https://www.kaggle.com/datasets/clmentbisaillon/fake-and-real-news-dataset):
 
 ```bash
-git clone https://github.com/your-username/fake-news-detector.git
-cd fake-news-detector
+python -m truthlens.ml.training --fake data/raw/Fake.csv --true data/raw/True.csv
+# or any CSV with text,label columns (0 = FAKE, 1 = REAL)
+python -m truthlens.ml.training --data data/news.csv
 ```
 
-### 2. Create a virtual environment
+With 50 or more samples, 20% is held out and metrics are saved to `models/basic_metrics.json`.
+
+### Run
 
 ```bash
-python -m venv venv
-source venv/bin/activate        # Linux/Mac
-# venv\Scripts\activate.bat     # Windows
+streamlit run streamlit_app.py          # UI on http://localhost:8501
+uvicorn truthlens.api.app:app --reload  # API docs on http://localhost:8000/docs
 ```
 
-### 3. Install dependencies
+### Develop
 
 ```bash
-pip install -r requirements.txt
-python -m spacy download en_core_web_sm
+pytest                 # tests
+ruff check . && ruff format --check .   # lint and formatting
 ```
 
-### 4. Download dataset
-
-1. Go to [Kaggle Dataset](https://www.kaggle.com/datasets/clmentbisaillon/fake-and-real-news-dataset)
-2. Download and extract `Fake.csv` and `True.csv`
-3. Place them in `data/raw/`
-
-```
-data/raw/
-├── Fake.csv
-└── True.csv
-```
-
-### 5. Train the Basic Model
-
-```bash
-cd src
-python train_basic.py
-```
-
-Training takes ~2–5 minutes on a standard laptop.
-
-### 6. (Optional) Fine-tune BERT
-
-> ⚠️ GPU strongly recommended. Takes ~1–3 hours on GPU, much longer on CPU.
-
-```bash
-python src/train_bert.py
-```
-
-### 7. Launch the Streamlit App
-
-```bash
-streamlit run app/streamlit_app.py
-```
-
-Open [http://localhost:8501](http://localhost:8501) in your browser.
+Set `ENVIRONMENT=production` and a strong `JWT_SECRET_KEY` before deploying the API. The built-in development secret is rejected in production.
 
 ---
 
@@ -260,14 +234,14 @@ TruthLens uses **LIME (Local Interpretable Model-agnostic Explanations)** to exp
 
 1. Push repo to GitHub
 2. Visit [share.streamlit.io](https://share.streamlit.io)
-3. Connect your repo, set **app/streamlit_app.py** as entry point
+3. Connect your repo, set **streamlit_app.py** as entry point
 4. Deploy!
 
 ### Render / Railway
 
 ```bash
 # Procfile
-web: streamlit run app/streamlit_app.py --server.port $PORT --server.address 0.0.0.0
+web: streamlit run streamlit_app.py --server.port $PORT --server.address 0.0.0.0
 ```
 
 ---

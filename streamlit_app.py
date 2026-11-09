@@ -13,49 +13,47 @@ Features:
   • Hindi → English translation
 """
 
-import sys
-import os
 import json
-import time
-from datetime import datetime
-import requests
+import sys
 import warnings
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any
+
+import requests
+
+# Allow `streamlit run streamlit_app.py` from a plain checkout (src layout).
+SRC = Path(__file__).resolve().parent / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
 
 warnings.filterwarnings("ignore")
-APP_VERSION = "1.0.1"
 
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
-from models.classifier import FakeNewsClassifier
-from models.confidence import ConfidenceCalibrator
-from models.ensemble import SoftVotingEnsemble
-from news.article_parser import ArticleParser
-from news.credibility import CredibilityCalculator
-from news.source_checker import SourceReliabilityChecker
-from news.url_analyzer import URLAnalyzer
-import pandas as pd
-import plotly.graph_objects as go
-import plotly.express as px
-
-# ── Path setup ────────────────────────────────────────────────
-ROOT = Path(__file__).resolve().parent
-SRC = ROOT / "src"
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from src.utils import (
-    load_model, save_prediction, load_history, clear_history,
-    decode_label, label_color, is_valid_input, truncate_words,
-    MODELS_DIR,
+from truthlens.config import APP_VERSION, models_dir
+from truthlens.labels import label_color
+from truthlens.ml.evaluation import get_comparison_table, load_basic_metrics
+from truthlens.ml.explainability import (
+    explain_basic_model,
+    explain_prediction_text,
+    explain_roberta,
+    explain_with_coefficients,
 )
-from src.data_preprocessing import clean_text
-from src.evaluate import load_basic_metrics, load_roberta_metrics, get_comparison_table
-from src.explainability import (
-    explain_basic_model, explain_with_coefficients,
-    explain_roberta, explain_prediction_text,
-)
+from truthlens.ml.model_store import ModelNotFoundError
+from truthlens.ml.predictor import Predictor
+from truthlens.ml.training import train_basic_model
+from truthlens.news.article_parser import ArticleParser
+from truthlens.news.credibility import CredibilityCalculator
+from truthlens.news.source_checker import SourceReliabilityChecker
+from truthlens.news.url_analyzer import URLAnalyzer
+from truthlens.services.history import HistoryStore
+from truthlens.validation import is_valid_input, truncate_words
+
+history_store = HistoryStore()
 
 # ─────────────────────────────────────────────────────────────
 # Page configuration
@@ -75,7 +73,8 @@ st.set_page_config(
 # Global CSS — premium dark theme
 # ─────────────────────────────────────────────────────────────
 
-st.markdown("""
+st.markdown(
+    """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=Inter:wght@300;400;500;600&display=swap');
 
@@ -311,7 +310,9 @@ h1,h2,h3 { font-family:'Syne',sans-serif; }
   box-shadow:0 0 0 2px rgba(99,102,241,.2) !important;
 }
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -319,9 +320,9 @@ h1,h2,h3 { font-family:'Syne',sans-serif; }
 # ─────────────────────────────────────────────────────────────
 
 _DEFAULTS = {
-    "last_result":      None,
+    "last_result": None,
     "last_explanation": None,
-    "last_human_exp":   "",
+    "last_human_exp": "",
 }
 for _k, _v in _DEFAULTS.items():
     if _k not in st.session_state:
@@ -332,30 +333,34 @@ for _k, _v in _DEFAULTS.items():
 # Cached model loaders
 # ─────────────────────────────────────────────────────────────
 
+
 @st.cache_resource(show_spinner=False)
-def _load_basic():
+def _load_predictor() -> Predictor | None:
     try:
-        m = load_model("basic_model.pkl")
-        v = load_model("tfidf_vectorizer.pkl")
-        return m, v
-    except FileNotFoundError:
+        return Predictor.from_store()
+    except ModelNotFoundError:
         try:
-            from src.train_basic import train_basic_model
-            results = train_basic_model()
-            m = load_model("basic_model.pkl")
-            v = load_model("tfidf_vectorizer.pkl")
-            return m, v
+            train_basic_model()
+            return Predictor.from_store()
         except Exception:
-            return None, None
+            return None
+
+
+def _load_basic():
+    predictor = _load_predictor()
+    if predictor is None:
+        return None, None
+    return predictor.model, predictor.vectorizer
 
 
 @st.cache_resource(show_spinner=False)
 def _load_roberta():
-    rob_dir = MODELS_DIR / "roberta_model"
+    rob_dir = models_dir() / "roberta_model"
     if not rob_dir.exists():
         return None, None
     try:
         from transformers import RobertaForSequenceClassification, RobertaTokenizerFast
+
         m = RobertaForSequenceClassification.from_pretrained(str(rob_dir))
         t = RobertaTokenizerFast.from_pretrained(str(rob_dir))
         m.eval()
@@ -368,40 +373,32 @@ def _load_roberta():
 # Prediction logic
 # ─────────────────────────────────────────────────────────────
 
-def run_prediction(text: str, model_choice: str) -> Optional[Dict]:
+
+def run_prediction(text: str, model_choice: str) -> dict | None:
     text = text.strip()
 
     if "Basic" in model_choice:
-        model, vec = _load_basic()
-        if model is None:
-            st.error("Basic model not found. Run `python src/train_basic.py`.")
+        predictor = _load_predictor()
+        if predictor is None:
+            st.error("Basic model not found. Run `python -m truthlens.ml.training`.")
             return None
-
-        cleaned = clean_text(text)
-        X = vec.transform([cleaned])
-        pred = model.predict(X)[0]
-        proba = model.predict_proba(X)[0]
-        label = decode_label(pred)
-
-        return {
-            "label": label,
-            "confidence": float(proba[pred]),
-            "prob_fake": float(proba[0]),
-            "prob_real": float(proba[1]),
-            "model_name": "Basic Model (TF-IDF + LR)",
-        }
+        return predictor.predict(text).to_dict()
     else:
-        import torch
         import numpy as np
+        import torch
+
         model, tok = _load_roberta()
         if model is None:
-            st.error("RoBERTa model not found. Run `python src/train_roberta.py`.")
+            st.error("RoBERTa model not found. Place a fine-tuned model in `models/roberta_model/`.")
             return None
         device = "cuda" if torch.cuda.is_available() else "cpu"
         model = model.to(device)
         inputs = tok(
-            truncate_words(text, 400), return_tensors="pt",
-            truncation=True, padding="max_length", max_length=256,
+            truncate_words(text, 400),
+            return_tensors="pt",
+            truncation=True,
+            padding="max_length",
+            max_length=256,
         ).to(device)
         with torch.no_grad():
             proba = torch.softmax(model(**inputs).logits, dim=-1).squeeze().cpu().numpy()
@@ -415,7 +412,7 @@ def run_prediction(text: str, model_choice: str) -> Optional[Dict]:
         }
 
 
-def run_explanation(text: str, model_choice: str) -> Optional[Dict]:
+def run_explanation(text: str, model_choice: str) -> dict | None:
     model, vec = _load_basic()
     if model is None:
         return None
@@ -435,9 +432,11 @@ def run_explanation(text: str, model_choice: str) -> Optional[Dict]:
 # URL extraction
 # ─────────────────────────────────────────────────────────────
 
-def extract_from_url(url: str) -> Optional[str]:
+
+def extract_from_url(url: str) -> str | None:
     try:
         from newspaper import Article
+
         art = Article(url)
         art.download()
         art.parse()
@@ -451,6 +450,7 @@ def extract_from_url(url: str) -> Optional[str]:
 # NewsAPI
 # ─────────────────────────────────────────────────────────────
 
+
 @st.cache_data(ttl=300)
 def fetch_news(api_key: str, query: str, n: int = 6) -> list:
     if not api_key:
@@ -458,8 +458,7 @@ def fetch_news(api_key: str, query: str, n: int = 6) -> list:
     try:
         r = requests.get(
             "https://newsapi.org/v2/everything",
-            params={"q": query, "pageSize": n, "sortBy": "publishedAt",
-                    "language": "en", "apiKey": api_key},
+            params={"q": query, "pageSize": n, "sortBy": "publishedAt", "language": "en", "apiKey": api_key},
             timeout=10,
         )
         r.raise_for_status()
@@ -472,22 +471,46 @@ def fetch_news(api_key: str, query: str, n: int = 6) -> list:
 # Hindi translation
 # ─────────────────────────────────────────────────────────────
 
+
 def translate_hi_en(text: str) -> str:
     if not text.strip():
         return ""
 
     try:
         from deep_translator import GoogleTranslator
+
         return GoogleTranslator(source="hi", target="en").translate(text)
     except Exception as e:
         st.warning(f"Translation failed: {e}")
         return text
 
 
-def analyze_sentiment(text: str) -> Dict[str, Any]:
+def analyze_sentiment(text: str) -> dict[str, Any]:
     lowered = text.lower()
-    positive_terms = ["good", "support", "evidence", "verified", "clear", "stable", "improvement", "trust", "official", "responsible"]
-    negative_terms = ["fraud", "lie", "fake", "scam", "shocking", "panic", "hoax", "deceptive", "conspiracy", "misleading"]
+    positive_terms = [
+        "good",
+        "support",
+        "evidence",
+        "verified",
+        "clear",
+        "stable",
+        "improvement",
+        "trust",
+        "official",
+        "responsible",
+    ]
+    negative_terms = [
+        "fraud",
+        "lie",
+        "fake",
+        "scam",
+        "shocking",
+        "panic",
+        "hoax",
+        "deceptive",
+        "conspiracy",
+        "misleading",
+    ]
     pos_hits = [term for term in positive_terms if term in lowered]
     neg_hits = [term for term in negative_terms if term in lowered]
     score = (len(pos_hits) - len(neg_hits)) / max(1, len(pos_hits) + len(neg_hits) + 1)
@@ -505,7 +528,7 @@ def analyze_sentiment(text: str) -> Dict[str, Any]:
     }
 
 
-def analyze_bias(text: str) -> Dict[str, Any]:
+def analyze_bias(text: str) -> dict[str, Any]:
     lowered = text.lower()
     sensational_terms = ["shocking", "explosive", "urgent", "secret", "must read", "bizarre", "viral", "outrageous"]
     emotional_terms = ["panic", "outrageous", "horrifying", "disaster", "devastating", "shocking"]
@@ -530,7 +553,7 @@ def analyze_bias(text: str) -> Dict[str, Any]:
     }
 
 
-def build_news_intelligence(text: str, url: str | None = None) -> Dict[str, Any]:
+def build_news_intelligence(text: str, url: str | None = None) -> dict[str, Any]:
     article = ArticleParser.parse_text(text, url=url)
     source_url = url or "https://example.com"
     source_analysis = SourceReliabilityChecker().evaluate(source_url)
@@ -554,9 +577,9 @@ def build_news_intelligence(text: str, url: str | None = None) -> Dict[str, Any]
     }
 
 
-def build_download_report(result: Dict[str, Any], intelligence: Dict[str, Any]) -> bytes:
+def build_download_report(result: dict[str, Any], intelligence: dict[str, Any]) -> bytes:
     payload = {
-        "generated_at": datetime.utcnow().isoformat(),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
         "prediction": result.get("label"),
         "confidence": round(float(result.get("confidence", 0.0)), 4),
         "model_name": result.get("model_name", "TruthLens"),
@@ -569,29 +592,34 @@ def build_download_report(result: Dict[str, Any], intelligence: Dict[str, Any]) 
 # Plotly charts
 # ─────────────────────────────────────────────────────────────
 
+
 def gauge_chart(conf: float, label: str) -> go.Figure:
     color = "#22c55e" if label == "REAL" else "#ef4444"
-    fig = go.Figure(go.Indicator(
-        mode="gauge+number",
-        value=round(conf * 100, 1),
-        title={"text": "Confidence", "font": {"size": 14, "color": "#888"}},
-        number={"suffix": "%", "font": {"size": 40, "color": color}},
-        gauge={
-            "axis": {"range": [0, 100], "tickcolor": "#333", "tickfont": {"color": "#555"}},
-            "bar": {"color": color, "thickness": 0.22},
-            "bgcolor": "#0a0a18",
-            "bordercolor": "#1e1e35",
-            "steps": [
-                {"range": [0, 50], "color": "#1a0a0a"},
-                {"range": [50, 70], "color": "#1a1a0a"},
-                {"range": [70, 100], "color": "#0a1a10"},
-            ],
-            "threshold": {"line": {"color": color, "width": 3}, "thickness": .8, "value": round(conf * 100, 1)},
-        },
-    ))
+    fig = go.Figure(
+        go.Indicator(
+            mode="gauge+number",
+            value=round(conf * 100, 1),
+            title={"text": "Confidence", "font": {"size": 14, "color": "#888"}},
+            number={"suffix": "%", "font": {"size": 40, "color": color}},
+            gauge={
+                "axis": {"range": [0, 100], "tickcolor": "#333", "tickfont": {"color": "#555"}},
+                "bar": {"color": color, "thickness": 0.22},
+                "bgcolor": "#0a0a18",
+                "bordercolor": "#1e1e35",
+                "steps": [
+                    {"range": [0, 50], "color": "#1a0a0a"},
+                    {"range": [50, 70], "color": "#1a1a0a"},
+                    {"range": [70, 100], "color": "#0a1a10"},
+                ],
+                "threshold": {"line": {"color": color, "width": 3}, "thickness": 0.8, "value": round(conf * 100, 1)},
+            },
+        )
+    )
     fig.update_layout(
-        height=220, margin=dict(l=20, r=20, t=50, b=0),
-        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        height=220,
+        margin=dict(l=20, r=20, t=50, b=0),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
         font={"color": "#ccc"},
     )
     return fig
@@ -599,20 +627,34 @@ def gauge_chart(conf: float, label: str) -> go.Figure:
 
 def prob_bar(pf: float, pr: float) -> go.Figure:
     fig = go.Figure()
-    fig.add_trace(go.Bar(
-        x=[round(pf * 100, 1)], name="FAKE", orientation="h",
-        marker_color="#ef4444", text=[f"FAKE  {pf * 100:.1f}%"],
-        textposition="inside", insidetextanchor="middle"
-    ))
-    fig.add_trace(go.Bar(
-        x=[round(pr * 100, 1)], name="REAL", orientation="h",
-        marker_color="#22c55e", text=[f"REAL  {pr * 100:.1f}%"],
-        textposition="inside", insidetextanchor="middle"
-    ))
+    fig.add_trace(
+        go.Bar(
+            x=[round(pf * 100, 1)],
+            name="FAKE",
+            orientation="h",
+            marker_color="#ef4444",
+            text=[f"FAKE  {pf * 100:.1f}%"],
+            textposition="inside",
+            insidetextanchor="middle",
+        )
+    )
+    fig.add_trace(
+        go.Bar(
+            x=[round(pr * 100, 1)],
+            name="REAL",
+            orientation="h",
+            marker_color="#22c55e",
+            text=[f"REAL  {pr * 100:.1f}%"],
+            textposition="inside",
+            insidetextanchor="middle",
+        )
+    )
     fig.update_layout(
-        barmode="stack", height=70,
+        barmode="stack",
+        height=70,
         margin=dict(l=0, r=0, t=0, b=0),
-        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
         showlegend=False,
         xaxis={"range": [0, 100], "showticklabels": False, "showgrid": False},
         yaxis={"showticklabels": False, "showgrid": False},
@@ -626,7 +668,8 @@ def prob_bar(pf: float, pr: float) -> go.Figure:
 # ─────────────────────────────────────────────────────────────
 
 with st.sidebar:
-    st.markdown("""
+    st.markdown(
+        """
     <div style="text-align:center;padding:1.5rem 0 1rem;">
       <div style="font-size:2.8rem;">🔍</div>
       <div style="font-family:'Syne',sans-serif;font-size:1.5rem;
@@ -635,7 +678,9 @@ with st.sidebar:
                   text-transform:uppercase;margin-top:.2rem;">Fake News Detector v2</div>
     </div>
     <hr style="border:none;border-top:1px solid #1e1e35;margin:1rem 0;">
-    """, unsafe_allow_html=True)
+    """,
+        unsafe_allow_html=True,
+    )
 
     model_choice = st.selectbox(
         "🤖 Model",
@@ -647,9 +692,7 @@ with st.sidebar:
 
     st.markdown("<hr style='border:none;border-top:1px solid #1e1e35;'>", unsafe_allow_html=True)
 
-    news_api_key = st.text_input(
-        "📡 NewsAPI Key", type="password", placeholder="newsapi.org key…"
-    )
+    news_api_key = st.text_input("📡 NewsAPI Key", type="password", placeholder="newsapi.org key…")
     news_query = st.text_input("News query", value="technology AI")
 
     st.markdown("<hr style='border:none;border-top:1px solid #1e1e35;'>", unsafe_allow_html=True)
@@ -657,17 +700,13 @@ with st.sidebar:
     # Model status
     st.markdown("**Model Status**")
     bm, bv = _load_basic()
-    st.markdown(
-        f"{'🟢' if bm else '🔴'} Basic Model — {'ready' if bm else 'not trained'}"
-    )
+    st.markdown(f"{'🟢' if bm else '🔴'} Basic Model — {'ready' if bm else 'not trained'}")
     rm, rt = _load_roberta()
-    st.markdown(
-        f"{'🟢' if rm else '🟡'} RoBERTa — {'ready' if rm else 'not trained'}"
-    )
+    st.markdown(f"{'🟢' if rm else '🟡'} RoBERTa — {'ready' if rm else 'not trained'}")
 
     st.markdown("<hr style='border:none;border-top:1px solid #1e1e35;'>", unsafe_allow_html=True)
     if st.button("🗑️ Clear History", use_container_width=True):
-        clear_history()
+        history_store.clear()
         st.success("Cleared.")
 
 
@@ -675,7 +714,8 @@ with st.sidebar:
 # Hero
 # ─────────────────────────────────────────────────────────────
 
-st.markdown("""
+st.markdown(
+    """
 <div class="hero">
   <div class="hero-badge">AI · NLP · Explainability</div>
   <div class="hero-title">TruthLens</div>
@@ -684,16 +724,18 @@ st.markdown("""
     and fine-tuned RoBERTa — with LIME word-level explanations and human-readable reasoning.
   </div>
 </div>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
 
 # ─────────────────────────────────────────────────────────────
 # Tabs
 # ─────────────────────────────────────────────────────────────
 
-tab_text, tab_url, tab_live, tab_compare, tab_history = st.tabs([
-    "📝 Classify Text", "🔗 URL", "📡 Live News", "📊 Comparison", "📜 History"
-])
+tab_text, tab_url, tab_live, tab_compare, tab_history = st.tabs(
+    ["📝 Classify Text", "🔗 URL", "📡 Live News", "📊 Comparison", "📜 History"]
+)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -743,25 +785,31 @@ with tab_text:
 
                 # ── Low-confidence warning ────────────────────
                 if conf < 0.70:
-                    st.markdown("""
+                    st.markdown(
+                        f"""
                     <div class="warn-banner">
-                      ⚠️ <strong>Low confidence ({:.0f}%)</strong> — The model is uncertain.
+                      ⚠️ <strong>Low confidence ({conf * 100:.0f}%)</strong> — The model is uncertain.
                       Cross-reference this result with multiple trusted sources before drawing conclusions.
                     </div>
-                    """.format(conf * 100), unsafe_allow_html=True)
+                    """,
+                        unsafe_allow_html=True,
+                    )
 
                 # ── Result card ───────────────────────────────
                 card_cls = "fake-card" if label == "FAKE" else "real-card"
                 emoji = "🚫" if label == "FAKE" else "✅"
 
-                st.markdown(f"""
+                st.markdown(
+                    f"""
                 <div class="result-card {card_cls}">
                   <span class="result-emoji">{emoji}</span>
                   <div class="result-label">{label}</div>
                   <div class="result-conf">Confidence: <strong>{conf * 100:.1f}%</strong></div>
-                  <div class="result-model">Model: {result['model_name']}</div>
+                  <div class="result-model">Model: {result["model_name"]}</div>
                 </div>
-                """, unsafe_allow_html=True)
+                """,
+                    unsafe_allow_html=True,
+                )
 
                 # ── Charts ────────────────────────────────────
                 col_g, col_p = st.columns([1, 1])
@@ -776,8 +824,8 @@ with tab_text:
                     st.markdown(f"""
 | Class | Probability |
 |-------|------------|
-| 🚫 FAKE | {result['prob_fake'] * 100:.2f}% |
-| ✅ REAL | {result['prob_real'] * 100:.2f}% |
+| 🚫 FAKE | {result["prob_fake"] * 100:.2f}% |
+| ✅ REAL | {result["prob_real"] * 100:.2f}% |
 """)
 
                 # ── News intelligence panel ───────────────────
@@ -791,29 +839,42 @@ with tab_text:
                 st.markdown("### 🧠 TruthLens AI Pipeline")
                 c1, c2, c3 = st.columns(3)
                 with c1:
-                    st.markdown(f"<div class='metric-box'><div class='metric-val'>{credibility['percentage']:.1f}%</div><div class='metric-lbl'>Credibility</div></div>", unsafe_allow_html=True)
+                    st.markdown(
+                        f"<div class='metric-box'><div class='metric-val'>{credibility['percentage']:.1f}%</div><div class='metric-lbl'>Credibility</div></div>",
+                        unsafe_allow_html=True,
+                    )
                 with c2:
-                    st.markdown(f"<div class='metric-box'><div class='metric-val'>{sentiment['label']}</div><div class='metric-lbl'>Sentiment</div></div>", unsafe_allow_html=True)
+                    st.markdown(
+                        f"<div class='metric-box'><div class='metric-val'>{sentiment['label']}</div><div class='metric-lbl'>Sentiment</div></div>",
+                        unsafe_allow_html=True,
+                    )
                 with c3:
-                    st.markdown(f"<div class='metric-box'><div class='metric-val'>{bias['label']}</div><div class='metric-lbl'>Bias</div></div>", unsafe_allow_html=True)
+                    st.markdown(
+                        f"<div class='metric-box'><div class='metric-val'>{bias['label']}</div><div class='metric-lbl'>Bias</div></div>",
+                        unsafe_allow_html=True,
+                    )
 
                 info_cols = st.columns(3)
                 with info_cols[0]:
-                    st.markdown(f"**Source reliability:** {source.get('score', 0.0):.2f} ({source.get('risk_level', 'unknown')})")
+                    st.markdown(
+                        f"**Source reliability:** {source.get('score', 0.0):.2f} ({source.get('risk_level', 'unknown')})"
+                    )
                 with info_cols[1]:
                     st.markdown(f"**Sentiment score:** {sentiment['score']:.2f}")
                 with info_cols[2]:
                     st.markdown(f"**Bias score:** {bias['score']:.2f}")
 
                 with st.expander("📊 Detailed source and credibility report"):
-                    st.json({
-                        "url_analysis": intelligence["url_analysis"],
-                        "source": source,
-                        "credibility": credibility,
-                        "sentiment": sentiment,
-                        "bias": bias,
-                        "metadata": intelligence["article_metadata"],
-                    })
+                    st.json(
+                        {
+                            "url_analysis": intelligence["url_analysis"],
+                            "source": source,
+                            "credibility": credibility,
+                            "sentiment": sentiment,
+                            "bias": bias,
+                            "metadata": intelligence["article_metadata"],
+                        }
+                    )
 
                 report_bytes = build_download_report(result, intelligence)
                 st.download_button(
@@ -863,26 +924,21 @@ with tab_text:
                         with col_f:
                             st.markdown("**🚫 FAKE-signal words**")
                             chips = " ".join(
-                                f'<span class="chip chip-fake">{w}</span>'
-                                for w, _ in exp["top_fake_words"]
+                                f'<span class="chip chip-fake">{w}</span>' for w, _ in exp["top_fake_words"]
                             )
                             st.markdown(chips or "_None found_", unsafe_allow_html=True)
                         with col_r:
                             st.markdown("**✅ REAL-signal words**")
                             chips = " ".join(
-                                f'<span class="chip chip-real">{w}</span>'
-                                for w, _ in exp["top_real_words"]
+                                f'<span class="chip chip-real">{w}</span>' for w, _ in exp["top_real_words"]
                             )
                             st.markdown(chips or "_None found_", unsafe_allow_html=True)
 
                 # ── Save to history ───────────────────────────
                 top_words = []
                 if exp:
-                    top_words = (
-                        [w for w, _ in exp["top_fake_words"][:3]]
-                        + [w for w, _ in exp["top_real_words"][:3]]
-                    )
-                save_prediction(
+                    top_words = [w for w, _ in exp["top_fake_words"][:3]] + [w for w, _ in exp["top_real_words"][:3]]
+                history_store.add(
                     text=classify_text,
                     model_name=result["model_name"],
                     prediction=label,
@@ -925,18 +981,24 @@ with tab_url:
                     card_cls = "fake-card" if label == "FAKE" else "real-card"
                     emoji = "🚫" if label == "FAKE" else "✅"
 
-                    st.markdown(f"""
+                    st.markdown(
+                        f"""
                     <div class="result-card {card_cls}">
                       <span class="result-emoji">{emoji}</span>
                       <div class="result-label">{label}</div>
-                      <div class="result-conf">Confidence: {res['confidence'] * 100:.1f}%</div>
+                      <div class="result-conf">Confidence: {res["confidence"] * 100:.1f}%</div>
                     </div>
-                    """, unsafe_allow_html=True)
+                    """,
+                        unsafe_allow_html=True,
+                    )
 
                     if res["confidence"] < 0.70:
-                        st.markdown("""
+                        st.markdown(
+                            """
                         <div class="warn-banner">⚠️ <strong>Low confidence</strong> — verify with additional sources.</div>
-                        """, unsafe_allow_html=True)
+                        """,
+                            unsafe_allow_html=True,
+                        )
 
                     st.plotly_chart(
                         prob_bar(res["prob_fake"], res["prob_real"]),
@@ -956,13 +1018,15 @@ with tab_url:
                         st.metric("Sentiment", sentiment["label"])
                     with c3:
                         st.metric("Bias", bias["label"])
-                    st.json({
-                        "source_reliability": source,
-                        "credibility": credibility,
-                        "sentiment": sentiment,
-                        "bias": bias,
-                        "metadata": intelligence["article_metadata"],
-                    })
+                    st.json(
+                        {
+                            "source_reliability": source,
+                            "credibility": credibility,
+                            "sentiment": sentiment,
+                            "bias": bias,
+                            "metadata": intelligence["article_metadata"],
+                        }
+                    )
                     st.download_button(
                         "📄 Download report",
                         build_download_report(res, intelligence),
@@ -970,7 +1034,7 @@ with tab_url:
                         mime="application/json",
                         use_container_width=True,
                     )
-                    save_prediction(article, res["model_name"], label, res["confidence"])
+                    history_store.add(article, res["model_name"], label, res["confidence"])
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1003,17 +1067,18 @@ with tab_live:
                     else:
                         res = None
 
-                    l = res["label"] if res else "UNKNOWN"
+                    lbl = res["label"] if res else "UNKNOWN"
                     c = res["confidence"] if res else 0.0
-                    col = label_color(l)
+                    col = label_color(lbl)
                     src = art.get("source", {}).get("name", "?")
                     dt = (art.get("publishedAt", "") or "")[:10]
                     url = art.get("url", "#")
 
-                    st.markdown(f"""
+                    st.markdown(
+                        f"""
                     <div class="news-card">
                       <div style="font-weight:600;color:#d0d0e8;">
-                        <span style="color:{col};font-weight:700;">[{l} {c * 100:.0f}%]</span>
+                        <span style="color:{col};font-weight:700;">[{lbl} {c * 100:.0f}%]</span>
                         &nbsp;{title}
                       </div>
                       <div style="font-size:.78rem;color:#555;margin-top:.4rem;">
@@ -1021,7 +1086,9 @@ with tab_live:
                         <a href="{url}" target="_blank" style="color:#6366f1;">Read full article →</a>
                       </div>
                     </div>
-                    """, unsafe_allow_html=True)
+                    """,
+                        unsafe_allow_html=True,
+                    )
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1036,7 +1103,7 @@ with tab_compare:
         st.info(
             "No trained models found yet.\n\n"
             "**Train models:**\n"
-            "```\npython src/train_basic.py\npython src/train_roberta.py\n```"
+            "```\npython -m truthlens.ml.training --data your_dataset.csv\n```"
         )
     else:
         METRIC_COLS = ["Accuracy", "Precision", "Recall", "F1-Score"]
@@ -1052,12 +1119,15 @@ with tab_compare:
                 except (ValueError, TypeError):
                     display = str(val)
                 with cols[i]:
-                    st.markdown(f"""
+                    st.markdown(
+                        f"""
                     <div class="metric-box">
                       <div class="metric-val">{display}</div>
                       <div class="metric-lbl">{m}</div>
                     </div>
-                    """, unsafe_allow_html=True)
+                    """,
+                        unsafe_allow_html=True,
+                    )
             st.markdown("")
 
         # Bar chart
@@ -1072,8 +1142,12 @@ with tab_compare:
 
         if plot_rows:
             fig = px.bar(
-                pd.DataFrame(plot_rows), x="Metric", y="Score", color="Model",
-                barmode="group", text_auto=".3f",
+                pd.DataFrame(plot_rows),
+                x="Metric",
+                y="Score",
+                color="Model",
+                barmode="group",
+                text_auto=".3f",
                 color_discrete_sequence=["#6366f1", "#22c55e"],
                 template="plotly_dark",
             )
@@ -1106,7 +1180,7 @@ with tab_compare:
 with tab_history:
     st.markdown("### 📜 Prediction History")
     st.caption("Review and export your previous prediction results.")
-    history = load_history()
+    history = history_store.load()
 
     if not history:
         st.info("No predictions yet. Classify some articles to see history here.")
@@ -1120,19 +1194,32 @@ with tab_history:
 
         c1, c2, c3, c4 = st.columns(4)
         with c1:
-            st.markdown(f'<div class="metric-box"><div class="metric-val">{total}</div><div class="metric-lbl">Total</div></div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="metric-box"><div class="metric-val">{total}</div><div class="metric-lbl">Total</div></div>',
+                unsafe_allow_html=True,
+            )
         with c2:
-            st.markdown(f'<div class="metric-box"><div class="metric-val" style="color:#ef4444">{n_fake}</div><div class="metric-lbl">FAKE</div></div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="metric-box"><div class="metric-val" style="color:#ef4444">{n_fake}</div><div class="metric-lbl">FAKE</div></div>',
+                unsafe_allow_html=True,
+            )
         with c3:
-            st.markdown(f'<div class="metric-box"><div class="metric-val" style="color:#22c55e">{n_real}</div><div class="metric-lbl">REAL</div></div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="metric-box"><div class="metric-val" style="color:#22c55e">{n_real}</div><div class="metric-lbl">REAL</div></div>',
+                unsafe_allow_html=True,
+            )
         with c4:
-            st.markdown(f'<div class="metric-box"><div class="metric-val">{avg_conf * 100:.0f}%</div><div class="metric-lbl">Avg Conf</div></div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="metric-box"><div class="metric-val">{avg_conf * 100:.0f}%</div><div class="metric-lbl">Avg Conf</div></div>',
+                unsafe_allow_html=True,
+            )
 
         st.markdown("")
 
         # Pie chart
         fig_pie = px.pie(
-            values=[n_fake, n_real], names=["FAKE", "REAL"],
+            values=[n_fake, n_real],
+            names=["FAKE", "REAL"],
             color_discrete_sequence=["#ef4444", "#22c55e"],
             template="plotly_dark",
             title="Distribution",
@@ -1152,13 +1239,16 @@ with tab_history:
             col = label_color(lbl)
             hexp = rec.get("human_explanation", "")
 
-            st.markdown(f"""
+            st.markdown(
+                f"""
             <div class="hist-row">
               <span style="color:{col};font-weight:700;min-width:50px;">{lbl}</span>
               <span style="flex:1;color:#9090b0;">{prev}…</span>
-              <span style="color:#444;font-size:.78rem;white-space:nowrap;">{conf * 100:.0f}% | {mdl.split('(')[0].strip()} | {ts}</span>
+              <span style="color:#444;font-size:.78rem;white-space:nowrap;">{conf * 100:.0f}% | {mdl.split("(")[0].strip()} | {ts}</span>
             </div>
-            """, unsafe_allow_html=True)
+            """,
+                unsafe_allow_html=True,
+            )
 
             if hexp:
                 with st.expander("💬 Why?"):
@@ -1167,6 +1257,9 @@ with tab_history:
         # CSV export
         csv = hdf.to_csv(index=False).encode("utf-8")
         st.download_button(
-            "⬇️ Export CSV", csv, "truthlens_history.csv", mime="text/csv",
+            "⬇️ Export CSV",
+            csv,
+            "truthlens_history.csv",
+            mime="text/csv",
             use_container_width=True,
         )
