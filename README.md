@@ -31,7 +31,7 @@
 
 ## 🌟 Overview
 
-TruthLens is a full-stack fake news detection system that classifies news articles as **REAL** or **FAKE** using both traditional machine learning (TF-IDF + Logistic Regression) and state-of-the-art deep learning (BERT). The system includes a beautiful Streamlit web UI, explainable AI (LIME), live news scanning via NewsAPI, URL-based article extraction, multilingual support (Hindi), and a prediction history dashboard.
+TruthLens is a full-stack fake news detection system that classifies news articles as **REAL** or **FAKE** using both traditional machine learning (TF-IDF + Logistic Regression) and deep learning (RoBERTa). The system includes a beautiful Streamlit web UI, explainable AI (LIME), live news scanning via NewsAPI, URL-based article extraction, multilingual support (Hindi), and a prediction history dashboard.
 
 ---
 
@@ -41,7 +41,7 @@ TruthLens is a full-stack fake news detection system that classifies news articl
 |---------|--------|
 | 📝 Text classification (Real/Fake) | ✅ |
 | 🤖 Basic Model: TF-IDF + Logistic Regression | ✅ |
-| 🧠 Advanced Model: BERT fine-tuned | ✅ |
+| 🧠 Advanced Model: RoBERTa (bring your own fine-tuned weights) | ✅ |
 | 🔍 LIME explainability (word highlighting) | ✅ |
 | 📊 Confidence gauge + probability visualization | ✅ |
 | 🔗 URL → article extraction → classify | ✅ |
@@ -57,7 +57,7 @@ TruthLens is a full-stack fake news detection system that classifies news articl
 **Backend / ML**
 - Python 3.10+
 - Scikit-learn (Logistic Regression, TF-IDF)
-- HuggingFace Transformers (BERT)
+- HuggingFace Transformers (RoBERTa)
 - PyTorch
 - NLTK (text preprocessing)
 - LIME (explainability)
@@ -180,25 +180,15 @@ Set `ENVIRONMENT=production` and a strong `JWT_SECRET_KEY` before deploying the 
 
 ## 🤖 Models
 
-### Basic Model: TF-IDF + Logistic Regression
+### Basic model: TF-IDF + Logistic Regression
 
-| Metric | Score |
-|--------|-------|
-| Accuracy | ~98.5% |
-| Precision | ~98.4% |
-| Recall | ~98.6% |
-| F1-Score | ~98.5% |
+Trained with `python -m truthlens.ml.training`. With 50 or more samples, 20% is held out and the metrics are saved to `models/basic_metrics.json`. This model also powers the word highlighting.
 
-### BERT Model (fine-tuned)
+### Advanced model: RoBERTa
 
-| Metric | Score |
-|--------|-------|
-| Accuracy | ~99.2% |
-| Precision | ~99.1% |
-| Recall | ~99.3% |
-| F1-Score | ~99.2% |
+The Streamlit app loads a fine-tuned RoBERTa model from `models/roberta_model` when one is available. Trained weights are not included in this repository.
 
-> *Scores are approximate and depend on dataset and training run.*
+Accuracy depends on your dataset and training run, so no scores are quoted here.
 
 ---
 
@@ -245,7 +235,7 @@ web: streamlit run streamlit_app.py --server.port $PORT --server.address 0.0.0.0
 ## 🔮 Future Improvements
 
 - [ ] Add SHAP explainability alongside LIME
-- [ ] Implement RoBERTa / DeBERTa for higher accuracy
+- [ ] Try DeBERTa
 - [ ] Integrate fact-checking APIs (Google Fact Check)
 - [ ] Browser extension for real-time detection
 - [ ] REST API endpoint (FastAPI)
